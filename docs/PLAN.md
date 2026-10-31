@@ -37,7 +37,7 @@
 | 存储 | toml（配置）+ 纯文件（实例/账号，0600 权限） | 不上数据库，自用够 |
 | 并发控制 | tokio Semaphore + 简单任务表 | 进度聚合到 UI |
 
-存储布局：
+存储布局（下表以 Linux 为例，三平台差异见「三、跨平台约定」）：
 
 ```
 ~/.config/mc_launcher/
@@ -53,7 +53,26 @@
 └─ logs/
 ```
 
-## 三、架构（cargo workspace）
+## 三、跨平台约定（Linux / Windows / macOS）
+
+目标：同一份代码三平台各自出包，本机（Arch + niri）做 Linux 验收，Windows/macOS 靠交叉 check 或 CI 出包。
+
+- **目录**（用 `directories` crate 的 ProjectDirs，不手写路径）：
+  - Linux: `~/.config/mc_launcher` + `~/.local/share/mc_launcher`
+  - Windows: `%APPDATA%\mc_launcher` + `%LOCALAPPDATA%\mc_launcher`
+  - macOS: `~/Library/Application Support/mc_launcher`
+- **路径**：统一 `PathBuf`，禁止字符串拼接；classpath 分隔符 `:` / `;` 由平台决定；Windows 260 字符限制 → 实例名限制长度、资源目录用短哈希分片。
+- **进程**：可执行名 `java` / `java.exe`；Windows 下 spawn 加 `CREATE_NO_WINDOW`（`std::os::windows::process::CommandExt`）避免弹黑框，并设置 `JAVA_TOOL_OPTIONS` 剥离避免污染；退出/杀进程用 `Child::kill` 统一语义。
+- **rules 求值**：os 名固定 `windows` / `osx` / `linux`（macOS 就是 `osx`），arch `x86` / `x86_64` / `arm64`（`aarch64`）。
+- **natives**：共用 `${natives_directory}/java` 等子目录，按 OS 决定解压/选用 `.dll` / `.dylib` / `.so`。
+- **Java 探测**：`JAVA_HOME` → `PATH` → 平台常见目录（Linux `/usr/lib/jvm/*`、Windows `C:\Program Files\Java\*`、macOS `/Library/Java/JavaVirtualMachines/*/Contents/Home`），每个候选跑一次 `-XshowSettings:properties -version` 确认 majorVersion + 架构。
+- **打包**：Linux 裸二进制/AppImage、Windows zip（后续 MSI）、macOS .app；图标与版本资源走 `build.rs`。
+- **构建矩阵**：本机缺 mingw-w64 与 windows target（`rustup target list` 只有 linux-gnu），需要时
+  `pacman -S mingw-w64-gcc && rustup target add x86_64-pc-windows-gnu` 做 `cargo check --target`；
+  真正出 Windows/macOS 包建议走 GitHub Actions（windows-latest / macos-latest）。
+- **验收**：M1 起每阶段 `cargo check --target` 三平台编译通过；功能只在 Linux + Windows 实机各跑一次。
+
+## 四、架构（cargo workspace）
 
 ```
 crates/
@@ -73,18 +92,18 @@ crates/
 └─ gui/               # eframe 六个页面
 ```
 
-## 四、里程碑（每个阶段结束都能跑）
+## 五、里程碑（每个阶段结束都能跑）
 
-- **M0 骨架**：workspace、配置读写、版本清单拉取与缓存、镜像源开关、日志基建。
+- **M0 骨架**：workspace、配置读写（按平台目录）、OS/arch 抽象层、版本清单拉取与缓存、镜像源开关、日志基建。
 - **M1 原版启动**：version json 解析 → 依赖/资源下载（并发+校验）→ 参数拼装 → spawn；`cli launch` 进主菜单。**这是地基，必须先过。**
 - **M2 实例 + Java**：实例 CRUD、Java 自动匹配与 runtime 下载、内存/参数/分辨率配置。
 - **M3 GUI 外壳**：egui 主页/版本/设置/日志页，接 M1/M2 的能力，双击实例启动。
 - **M4 加载器**：Fabric/Quilt 的 meta profile 叠加；NeoForge/Forge 安装器（优先复用官方 installer 的 `--installClient`，再考虑自实现 processors）；OptiFine jar 注入。
 - **M5 正版登录**：Azure 应用注册 → device code → XBL/XSTS → MC services；多账号、token 刷新、头像。
 - **M6 模组与整合包**：Modrinth 客户端、mrpack/CF zip 导入、模组启用禁用、依赖安装。
-- **M7 服务器页 + 收尾**：SLP ping、一键加入、自更新、日志归档、打包发布。
+- **M7 服务器页 + 收尾**：SLP ping、一键加入、自更新、日志归档；三平台打包（Linux 二进制 / Windows zip / macOS .app）。
 
-## 五、网络与镜像（本机实测，重要）
+## 六、网络与镜像（本机实测，重要）
 
 | 端点 | 实测 | 结论 |
 | --- | --- | --- |
@@ -104,7 +123,7 @@ crates/
 （version/asset/library/runtime/fabric-meta/neoforge-maven）。默认策略：可用性探测后自动选，失败自动切备用源。
 注意 BMCLAPI 的 manifest 是 302 跳转，需跟随后取，且 maven 路径与官方一一对应（已验证 `libraries/...`、`maven/net/neoforged/...`）。
 
-## 六、已知坑（按优先级）
+## 七、已知坑（按优先级）
 
 1. **rules 求值**：`os.name/arch/version` + `features`（is_demo_user、has_custom_resolution、quickPlay*）；无 `rules` = allow，有则按顺序 allow/disallow 覆盖。
 2. **参数 token 化**：`-cp` 与 `${classpath}` 是两个 token；classpath 分隔符 Linux `:` / Windows `;`；老版本 ClassPath 里 native 也要拼。
@@ -119,7 +138,7 @@ crates/
 11. **构建环境**：`~/.cargo` 在 workspace-write 下只读（os error 30），拉依赖需 danger-full-access 或先全权限 fetch；`target/` 项目内可写。
 12. **Wayland/NVIDIA**：egui 走 wgpu(Vulkan) 需驱动正常；沙箱内无 GPU 设备节点，GUI 冒烟测试需要全权限。
 
-## 七、按默认方案锁定的取舍
+## 八、按默认方案锁定的取舍
 
 1. GUI 用 egui；先 CLI 验证核心逻辑，再套界面（不牺牲功能，只调整顺序）。
 2. 加载器顺序按你自己的使用习惯：NeoForge → Fabric → Forge → Quilt → OptiFine。
