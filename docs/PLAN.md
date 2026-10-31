@@ -1,122 +1,128 @@
-# mc_launcher 规划
+# mc_launcher 规划（完全体）
 
-自用的 Minecraft 启动器（Rust）。目标不是复刻 PCL/HMCL 的规模，而是：
-**一条命令/一次点击把我自己的实例（含 NeoForge 模组）可靠地拉起来，且我能看懂它的每一行逻辑。**
+自用的 Minecraft 启动器（Rust）。**目标：功能闭环的完全体**——第三方启动器（PCL2 / HMCL）能干的事基本都能干，
+而不是「能启动原版就行」。区别只在于取舍哪些外部依赖需要自己的 key / 账号。
 
-## 目标与非目标
+## 一、功能矩阵
 
-目标（按优先级）：
-1. 能启动原版（现代格式版本，动态拉取版本清单，不硬编码版本号）
-2. 实例管理：一个实例 = 一个游戏目录 + 一份配置（版本、加载器、Java、内存、额外 JVM/游戏参数）
-3. 加载器：NeoForge 优先（本机模组工程 graft / JDTE 都是 NeoForge 26.1.2），其次 Fabric
-4. 账号：离线账号先跑通；正版（微软 OAuth）后置
-5. GUI 外壳（egui）：版本列表 / 实例列表 / 启动按钮 / 实时日志
+| # | 模块 | 范围 | 外部依赖 | 备注 |
+| --- | --- | --- | --- | --- |
+| 1 | 版本管理 | 原版全部 921 个版本（103 release / 757 snapshot / 35 old_alpha / 26 old_beta），自动缓存清单 | piston-meta | 老版本走 legacy 启动路径 |
+| 2 | 实例系统 | 多实例、独立 gameDir、版本/加载器/Java/内存/参数独立配置、复制、删除、导入导出 .zip | 无 | 实例目录即存档隔离 |
+| 3 | 加载器 | Fabric、Quilt、NeoForge、Forge（含 legacy 1.6-1.12）、OptiFine（外部 jar 注入） | fabric/quilt meta、neoforge/forge maven、optifine.net | NeoForge maven 被 DNS 污染，需镜像 |
+| 4 | 整合包 | CurseForge .zip、Modrinth .mrpack 导入；解析 manifest，批量下载模组/资源，处理 overrides | CF 需 API key、Modrinth 公开 | mrpack 是 zip+json，标准格式 |
+| 5 | 模组管理 | 搜索、安装、更新、依赖解析、启用/禁用、删除；Modrinth 优先，CurseForge 需 key | Modrinth / CF API | 版本匹配按 game_version + loader |
+| 6 | 账号 | 微软正版（device code + PKCE，XBL→XSTS→MC services）、离线账号、多账号、token 刷新、头像 | 需 Azure 应用 client_id | 自用可注册一个免费 Azure app |
+| 7 | 下载 | 并发 8、sha1/size 校验、断点续传、失败重试、多源（官方 / BMCLAPI / 自定义）、速度与剩余时间 | BMCLAPI 镜像 | 485MB 资源必须能显示进度 |
+| 8 | Java | 探测系统 JDK、自动下载 Mojang runtime（java-runtime-alpha/beta/gamma/delta/epsilon）、按 majorVersion 匹配、手动指定 | Mojang runtime manifest | 26.x 要 Java 25，legacy 要 8 |
+| 9 | 启动 | JVM/游戏参数、内存、分辨率、全屏、直连服务器、进程监控、退出码、崩溃日志高亮 | 无 | 核心逻辑必须先跑通 |
+| 10 | 服务器 | 服务器列表、ping 状态（SLP 协议）、一键启动加入 | 无 | SLP 协议简单，可借 `rust/mc` 的协议思路 |
+| 11 | 界面 | 主页（实例卡片）/ 版本下载 / 实例设置 / 模组 / 账号 / 设置 / 日志 六个页面 | egui | 中文界面 |
+| 12 | 维护 | 启动器自更新（可选）、日志归档、配置迁移 | GitHub Releases | 最后做 |
 
-非目标（明确不做，避免摊子铺大）：
-- Forge 老版本、1.12.2 及更早的 legacy 版本（格式完全不同，需要 natives 解压 + `minecraftArguments` 字符串解析）
-- 模组搜索/自动更新、整合包导入（后续可加）
-- 皮肤、多人服务器列表、内置服务器（`~/Projects/rust/mc` 那套是服务端协议库，暂时用不上）
+明确不做：皮肤站/披风上传、内置基岩版、联机大厅、直播/录像。
 
-## 技术选型
+## 二、技术选型
 
 | 事项 | 选择 | 理由 |
 | --- | --- | --- |
-| 语言 | Rust 2024, rustc 1.98 | 本机已装 |
-| 异步 | tokio | 并发下载、登录流程 |
-| HTTP | reqwest（rustls） | 免系统 OpenSSL 依赖 |
-| JSON | serde / serde_json | version json 全是嵌套结构 |
-| 错误 | anyhow（边界）+ thiserror（库内） | 自用项目不必过度设计 |
-| 校验 | sha1 + hex | Mojang 全部资源给 sha1 与 size |
-| GUI | eframe/egui | 即时模式，单进程无 web 胶水；备选 iced / Slint |
-| 日志 | tracing + tracing-subscriber | 启动参数、下载、进程输出都要可回溯 |
-| 锁文件 | fs2（或 tempfile+rename 原子写） | 防重复启动时写坏 instances 配置 |
+| 语言 | Rust 2024（rustc 1.98.1） | 本机已装 |
+| 异步 | tokio（多线程 runtime） | 并发下载/登录/进程 IO |
+| HTTP | reqwest + rustls，带连接池与重试中间件（自写小封装） | 免 OpenSSL；可注入镜像 base url |
+| JSON | serde / serde_json | 清单全是嵌套结构 |
+| 压缩 | zip（整合包、runtime）、flate2（部分资源） | mrpack/zip 标准 |
+| 校验 | sha1、sha2、md5（离线 UUID） | Mojang 资源全给 sha1 |
+| GUI | eframe/egui + egui_extras | 即时模式，无 web 胶水 |
+| 日志 | tracing + tracing-subscriber（滚动文件 + 内存缓冲给 UI） | 启动与下载问题要能回溯 |
+| 存储 | toml（配置）+ 纯文件（实例/账号，0600 权限） | 不上数据库，自用够 |
+| 并发控制 | tokio Semaphore + 简单任务表 | 进度聚合到 UI |
 
-存储布局（XDG）：
+存储布局：
 
 ```
-~/.config/mc_launcher/config.toml        # 全局配置：默认实例、Java 候选路径、并发数
+~/.config/mc_launcher/
+├─ config.toml          # 全局：镜像源、并发、默认 Java、主题
+└─ accounts.toml        # 账号与 token（0600）
 ~/.local/share/mc_launcher/
-├─ meta/                                # version_manifest_v2.json 缓存（TTL 1h）
-├─ versions/<id>/                       # 版本 json + client.jar
-├─ libraries/                           # 依赖库（按 maven 路径），下载后写 .sha1 标记
-├─ assets/indexes/<id>.json             # 资源索引
-├─ assets/objects/xx/<hash>             # 资源对象
-├─ runtimes/<component>/                # Mojang JBR 运行时（java-runtime-epsilon 等）
-└─ instances/<name>/                    # 游戏目录（= gameDir），mods/ 在这里
+├─ meta/                # version_manifest_v2 缓存
+├─ versions/<id>/       # version json + client.jar + <id>.json(加载器 profile)
+├─ libraries/           # maven 目录结构
+├─ assets/{indexes,objects}
+├─ runtimes/<component>/<arch>/
+├─ instances/<name>/    # gameDir：mods/ saves/ config/ options.txt mc_launcher.toml
+└─ logs/
 ```
 
-## 架构
-
-cargo workspace，core 与前端分离，方便 CLI 先跑通再套 GUI：
+## 三、架构（cargo workspace）
 
 ```
 crates/
-├─ core/        # 无 UI 依赖，全部可单测
-│  ├─ meta      # 版本清单、version json 模型（rules/arguments/downloads/logging/javaVersion）
-│  ├─ download  # 并发下载 + sha1/size 校验 + 重试 + 进度回调
-│  ├─ assets     # asset index → objects
-│  ├─ java       # 系统 JDK 探测、majorVersion 匹配、Mojang runtime 下载(zip + 权限)
-│  ├─ launch     # rules 求值、${} 变量替换、参数拼装、spawn + 日志流
-│  ├─ instance    # 实例 CRUD、gameDir 布局
-│  ├─ auth       # offline(uuid v3) / microsoft(device code + PKCE + XboxLive/XSTS)
-│  └─ loader     # fabric(meta API) / neoforge(官方 installer)
-├─ cli/         # `mc_launcher <install|list|launch|login>`，M1 的验收界面
-└─ gui/         # eframe 外壳，M2 之后
+├─ core/              # 无 UI 依赖，可单测
+│  ├─ meta/           # version_manifest、version json 模型、rules 求值
+│  ├─ download/       # 任务表、并发、校验、重试、进度事件、镜像源抽象
+│  ├─ assets/         # asset index → objects
+│  ├─ java/           # 系统 JDK 探测、runtime 组件下载、majorVersion 匹配
+│  ├─ launch/         # 参数拼装、变量替换、spawn、日志流、崩溃分析
+│  ├─ instance/       # 实例 CRUD、导入导出、gameDir 初始化
+│  ├─ loader/         # fabric / quilt / neoforge / forge / optifine
+│  ├─ modpack/        # mrpack / curseforge zip 导入
+│  ├─ mods/           # 模组元数据、启用禁用、Modrinth/CF 客户端
+│  ├─ auth/           # offline / microsoft
+│  └─ server/         # SLP ping、服务器列表
+├─ cli/               # 命令式入口（先于 GUI 验证核心）
+└─ gui/               # eframe 六个页面
 ```
 
-## 里程碑与验收
+## 四、里程碑（每个阶段结束都能跑）
 
-**M0 骨架（半天）**
-- workspace 拆分、config 读写、`mc_launcher list` 拉取并缓存 version_manifest_v2、打印可用版本
-- 验收：`mc_launcher list --type release | head` 出最近 5 个 release；断网时读缓存
+- **M0 骨架**：workspace、配置读写、版本清单拉取与缓存、镜像源开关、日志基建。
+- **M1 原版启动**：version json 解析 → 依赖/资源下载（并发+校验）→ 参数拼装 → spawn；`cli launch` 进主菜单。**这是地基，必须先过。**
+- **M2 实例 + Java**：实例 CRUD、Java 自动匹配与 runtime 下载、内存/参数/分辨率配置。
+- **M3 GUI 外壳**：egui 主页/版本/设置/日志页，接 M1/M2 的能力，双击实例启动。
+- **M4 加载器**：Fabric/Quilt 的 meta profile 叠加；NeoForge/Forge 安装器（优先复用官方 installer 的 `--installClient`，再考虑自实现 processors）；OptiFine jar 注入。
+- **M5 正版登录**：Azure 应用注册 → device code → XBL/XSTS → MC services；多账号、token 刷新、头像。
+- **M6 模组与整合包**：Modrinth 客户端、mrpack/CF zip 导入、模组启用禁用、依赖安装。
+- **M7 服务器页 + 收尾**：SLP ping、一键加入、自更新、日志归档、打包发布。
 
-**M1 原版可启动（核心，最有价值）**
-- 解析 version json（`arguments.jvm/game` + rules + features）、拼 classpath、变量替换
-- 下载 client.jar + libraries + assets（并发 8、sha1 校验、已存在跳过、失败重试 3 次）
-- 提交 `-Djava.library.path`/`-Djna.tmpdir` 等 natives 临时目录（现代版本不再需要解压 natives，但目录要建）
-- spawn java，stdout/stderr 转发，进程退出码回传；日志落 `~/.local/share/mc_launcher/logs/<instance>.log`
-- 验收：`mc_launcher launch --version 26.3 --offline --name Steve` 进入主菜单并能开单人世界
+## 五、网络与镜像（本机实测，重要）
 
-**M2 实例 + 图形界面**
-- 实例配置（版本、Java、内存上下限、分辨率、额外 JVM/游戏参数）、实例隔离的游戏目录
-- `mods/` 目录管理（复制/启用禁用 mods.txt 之类先不做，只暴露路径）
-- egui：版本列表 + 实例列表 + 设置 + 启动 + 日志面板
-- 验收：GUI 里双击实例起来；改内存上限后 `-Xmx` 生效
-
-**M3 加载器**
-- Fabric：`meta.fabricmc.net/v2/versions/loader/<game>/<loader>/profile/json` 直接拿 profile 叠加
-- NeoForge：下载官方 installer jar，`java -jar installer.jar --installClient <gameDir>` 在实例目录里生成 version profile，再按普通版本启动（省下自实现 processors；后续若嫌重再换自实现）
-- 验收：GUI 里新建 NeoForge 26.1.2 实例，装一次 graft 的 jar 能进游戏
-
-**M4 正版登录**
-- 设备码流（`https://login.microsoftonline.com/consumer/oauth2/v2.0/devicecode`）→ 轮询 token →
-  XBL(`user.auth.xboxlive.com`) → XSTS(`xsts.auth.xboxlive.com`) → `api.minecraftservices.com/authentication/login_with_xbox`
-  → `/minecraft/profile`
-- 需要自己在 Azure 注册一个应用拿 client_id（免费，个人用途可行）；token 与 refresh_token 存
-  `~/.config/mc_launcher/accounts.toml`（0600）
-- 验收：正版账号启动后能进正版验证服务器；token 过期自动 refresh
-
-## 已知坑（写在这里省得以后重踩）
-
-1. **rules 求值**：`os.name`/`os.arch`/`os.version` 与 `features`（is_demo_user、has_custom_resolution、quickPlay*）都要判；无 `rules` 视为允许，有 rules 则按 `action: allow/disallow` 顺序覆盖。
-2. **参数拼接**：`"${classpath}"` 与 `-cp` 是两个独立 token；classpath 分隔符 Linux `:`、Windows `;`。
-3. **变量表**：至少 auth_player_name / version_name / game_directory / assets_root / assets_index_name / auth_uuid / auth_access_token / clientid / auth_xuid / version_type / natives_directory / launcher_name / launcher_version / classpath。
-4. **版本格式差异**：1.13+ 用 `arguments`；≤1.12.2 用 `minecraftArguments` 字符串 + `natives` classifiers（需要解压 so/dll）。M1 只支持前者，遇到旧版本明确报错而不是崩。
-5. **Java 版本**：`javaVersion.majorVersion` 决定 JDK（26.3 需要 **25**；本机有 java-21 与 java-25）。Mojang 的 runtime 清单
-   `launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json` 可查 `java-runtime-epsilon`，下载后要 `chmod +x` 二进制。
-6. **资产体积**：26.3 的 asset index 全量约 **485MB**（597KB 索引 / 数千对象）。必须并发 + 断点续传 + 显示进度；首次下载慢是正常现象。
-7. **24.x/26.x 已无 natives classifiers**（26.3 里 0 个），LWJGL 原生库走 jar 内提取；`-Djava.library.path=${natives_directory}/java`、`-Djna.tmpdir`、`-Dorg.lwjgl.system.SharedLibraryExtractPath`、`-Dio.netty.native.workdir` 仍由 jvm args 指定，目录需预先创建。
-8. **NeoForge installer** 会跑 processors（重映射/打补丁），耗时且依赖网络；失败信息藏在它的输出里，必须把 installer 的 stdout 原样回显。
-9. **正版 token**：有效期约 24h，必须实现 refresh；缺 xuid 会导致部分服务器踢人。
-10. **构建环境**：workspace-write 沙箱下 `cargo fetch/build` 因 `~/.cargo` 只读会失败（os error 30），需要 danger-full-access 或先全权限 fetch 一次；`target/` 在项目内可正常写。
-
-## 待拍板
-
-| # | 决策 | 建议默认 |
+| 端点 | 实测 | 结论 |
 | --- | --- | --- |
-| 1 | GUI 框架 | egui（最快，无 web 栈） |
-| 2 | 先 CLI 后 GUI？ | 是，M1 用 CLI 验收启动逻辑 |
-| 3 | 账号优先级 | 离线先行，正版登录放 M4 |
-| 4 | 加载器顺序 | NeoForge > Fabric > Forge（Forge 不做） |
-| 5 | 支持版本范围 | 仅现代格式（1.13+，含 26.x），legacy 报错 |
-| 6 | Java 来源 | 优先系统 JDK 匹配 majorVersion，缺了再下 Mojang runtime |
+| piston-meta.mojang.com | 200 | 可用，主源 |
+| launchermeta.mojang.com（runtime 清单） | 200 | 可用 |
+| libraries.minecraft.net / resources | 200 | 可用 |
+| meta.fabricmc.net / meta.quiltmc.org | 200 | 可用 |
+| maven.neoforged.net | **000（DNS 被污染，解析到 31.13.95.38；无 IPv6 路由）** | **必须走镜像** |
+| files.minecraftforge.net | 200 | 可用 |
+| bmclapi2.bangbang93.com | 200（manifest 278KB、maven 镜像、fabric-meta、optifine 列表、version json 均 OK） | 镜像源主力 |
+| api.modrinth.com | 200 | 可用（限速约 300 req/min） |
+| api.curseforge.com | 403 | 需要 API key |
+| meta.liteloader.com | 000（项目已死） | 不做 LiteLoader |
+| optifine.net/adloadx | 200 | 无 API，需按下载页参数取 jar |
+
+**镜像层设计**：`download::Source` trait，实现 `Official` / `Bmclapi` / `Custom{base}` 三种；URL 映射表集中在一处
+（version/asset/library/runtime/fabric-meta/neoforge-maven）。默认策略：可用性探测后自动选，失败自动切备用源。
+注意 BMCLAPI 的 manifest 是 302 跳转，需跟随后取，且 maven 路径与官方一一对应（已验证 `libraries/...`、`maven/net/neoforged/...`）。
+
+## 六、已知坑（按优先级）
+
+1. **rules 求值**：`os.name/arch/version` + `features`（is_demo_user、has_custom_resolution、quickPlay*）；无 `rules` = allow，有则按顺序 allow/disallow 覆盖。
+2. **参数 token 化**：`-cp` 与 `${classpath}` 是两个 token；classpath 分隔符 Linux `:` / Windows `;`；老版本 ClassPath 里 native 也要拼。
+3. **legacy 与现代表述不同**：≤1.12.2 用 `minecraftArguments` 字符串 + `natives` classifiers（要解压 so/dll，排除 META-INF）；1.13+ 用 `arguments`。两套路径都要实现。
+4. **Java 版本错配**：26.3 → Java 25；1.20.5–1.21.x → 21；1.17–1.20.4 → 17；1.16 及更老 → 8。系统里只有 21/25，老版本必须能自动下 runtime。
+5. **现代版本无 natives classifiers**（26.3 为 0 个），LWJGL 走 jar 内提取；但 `-Djava.library.path=${natives_directory}/java`、`-Djna.tmpdir`、`-Dorg.lwjgl.system.SharedLibraryExtractPath`、`-Dio.netty.native.workdir` 的目录必须预先建好。
+6. **资产体积**：26.3 索引 597KB / 全量 ~485MB，数千小文件；必须并发 + 校验 + 进度，否则首启体验极差。
+7. **无 IPv6、DNS 污染环境**：NeoForge/部分 maven 必须镜像；下载器要能按 URL 前缀重写而不是全局代理。
+8. **Forge/NeoForge installer**：含 processors（重映射、打补丁），输出藏在 installer 日志里；失败要原样回显用户。
+9. **正版 token**：约 24h 有效期，必须 refresh；缺 xuid 会被部分服务器拒绝；device code 流程不能依赖内嵌浏览器。
+10. **整合包覆盖文件**：overrides/ 目录要按整合包类型区分（mrpack `overrides/`，CF 为 zip 内顶层 `mods/`、`config/`），且不能覆盖用户存档。
+11. **构建环境**：`~/.cargo` 在 workspace-write 下只读（os error 30），拉依赖需 danger-full-access 或先全权限 fetch；`target/` 项目内可写。
+12. **Wayland/NVIDIA**：egui 走 wgpu(Vulkan) 需驱动正常；沙箱内无 GPU 设备节点，GUI 冒烟测试需要全权限。
+
+## 七、按默认方案锁定的取舍
+
+1. GUI 用 egui；先 CLI 验证核心逻辑，再套界面（不牺牲功能，只调整顺序）。
+2. 加载器顺序按你自己的使用习惯：NeoForge → Fabric → Forge → Quilt → OptiFine。
+3. CurseForge 需要 API key：先做 Modrinth 全链路，CF 导入（读 zip 不需要 key）先支持，CF 搜索后置。
+4. 正版登录放 M5，需要你去 Azure 注册应用拿 client_id；离线账号从一开始就可用。
+5. 下载默认走「自动探测 + 失败回退镜像」，可在设置里手动锁源。
