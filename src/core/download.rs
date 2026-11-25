@@ -186,10 +186,27 @@ pub fn sha1_hex(bytes: &[u8]) -> String {
 }
 
 async fn sha1_hex_file(path: &Path) -> Result<String> {
-    let bytes = tokio::fs::read(path)
-        .await
-        .with_context(|| format!("failed to read file: {}", path.display()))?;
-    Ok(sha1_hex(&bytes))
+    // 大文件（jar/bson）不整份读进内存：分块读、边读边算。
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<String> {
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(&path)
+            .with_context(|| format!("failed to open file: {}", path.display()))?;
+        let mut hasher = Sha1::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let read = file
+                .read(&mut buf)
+                .with_context(|| format!("failed to read file: {}", path.display()))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buf[..read]);
+        }
+        Ok(hex_lower(hasher.finalize().as_slice()))
+    })
+    .await
+    .context("hashing task panicked")?
 }
 
 /// 并发下载器：源回退、重试、sha1 校验、原子落盘、进度上报、可取消。

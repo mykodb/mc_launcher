@@ -373,6 +373,15 @@ impl Config {
     }
 }
 
+/// 临时文件名里带上 pid 和一个自增序号：同一个配置文件被两个进程/两个线程
+/// 同时保存时，不会互相覆盖写了一半的临时文件。
+fn unique_tmp_path(parent: &Path, file_name: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()))
+}
+
 /// 同目录写临时文件再 rename，保证要么是旧内容要么是新内容。
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path
@@ -382,7 +391,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::create_dir_all(parent)?;
 
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = parent.join(format!(".{file_name}.tmp"));
+    let tmp = unique_tmp_path(parent, &file_name);
     {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(bytes)?;
@@ -405,7 +414,7 @@ pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::create_dir_all(parent)?;
 
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = parent.join(format!(".{file_name}.tmp"));
+    let tmp = unique_tmp_path(parent, &file_name);
     {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(bytes)?;
