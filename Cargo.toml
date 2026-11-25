@@ -1,6 +1,52 @@
 [package]
 name = "mc_launcher"
+default-run = "mc-launcher"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = []
+gui = ["dep:eframe", "dep:egui_extras", "dep:opener", "dep:ksni"]
+
+[[bin]]
+name = "mc-launcher"
+path = "src/main.rs"
+
+[[bin]]
+name = "mc-launcher-gui"
+path = "src/bin/mc-launcher-gui.rs"
+required-features = ["gui"]
+
 [dependencies]
+anyhow="1"
+clap = { version = "4", features = ["derive"] }
+directories = "6.0.0"
+fs4 = { version = "0.13", features = ["sync"] }
+md5 = "0.8.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "form", "query"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha1 = "0.11.0"
+sys-locale = "0.3.2"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time", "process"] }
+toml = "1.1.8"
+tracing = "0.1.44"
+tracing-appender = "0.2.5"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "local-time"] }
+# 日志抽屉要把 MC 的 epoch 毫秒换算成本地时间；tracing-subscriber 的
+# local-time 已经把它拉进来了，这里只是显式声明一次。
+time = { version = "0.3.55", features = ["local-offset"] }
+url = "2.5.8"
+zip = { version = "9.2.0", default-features = false, features = ["deflate"] }
+
+# 界面层（只在 --features gui 时编译）
+# 图标要认 png / webp / jpeg（上游 CDN 三种都有），统一在后台缩到 64×64。
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "webp",
+    "jpeg",
+] }
+eframe = { version = "0.37", optional = true, default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "clipboard"] }
+egui_extras = { version = "0.37", optional = true }
+opener = { version = "0.8", optional = true }
+ksni = { version = "0.2", optional = true, default-features = false }
