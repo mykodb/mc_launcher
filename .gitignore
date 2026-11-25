@@ -1,1 +1,14 @@
 /target
+
+# JetBrains 工程文件
+.idea/
+
+# 临时数据与生成物
+.scratch/
+.preview/
+/logs/
+__pycache__/
+*.pyc
+
+# 加载器安装器日志
+*-installer.jar.log
