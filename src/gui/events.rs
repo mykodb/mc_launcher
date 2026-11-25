@@ -76,6 +76,16 @@ pub enum Command {
         name: String,
         edits: Box<crate::core::instance::Edits>,
     },
+    /// 把扫描认出的项目身份补写进实例关系缓存。
+    ///
+    /// sha1 要在后台算（整份 jar 读一遍很慢），界面线程只负责挑出
+    /// 「已经认出平台项目、但关系缓存里还没有」的文件名和绝对路径。
+    RelationsBackfill {
+        /// 实例根目录，关系缓存写在 `<instance>/.mc_launcher/cache/relations.json`。
+        instance_dir: PathBuf,
+        /// `(文件名, 绝对路径)`。
+        files: Vec<(String, PathBuf)>,
+    },
     /// 启动一个实例（缺什么补什么）。
     Launch { task: TaskId, instance: String },
     /// 请求取消（下载中立刻停，游戏里等于 kill）。
@@ -241,6 +251,8 @@ pub enum Event {
     InstanceSaved(Box<crate::core::instance::Instance>),
     /// 实例设置保存失败。
     InstanceSaveFailed(String),
+    /// 扫描身份补写关系缓存完成，`added` 是这次新补的条数。
+    RelationsBackfilled { added: usize },
     /// 整合包识别结果（预览弹窗）。
     ModpackPreview {
         request: u64,
@@ -277,8 +289,8 @@ pub enum Event {
         request: u64,
         categories: Vec<crate::core::market::MarketCategory>,
     },
-    /// 一张市场图标已经写进缓存，界面自己去读纹理。
-    MarketIcon { key: String },
+    /// 一张市场图标处理完了；`ok` 为假表示下载/解码失败（界面别再卡在 pending 里）。
+    MarketIcon { key: String, ok: bool },
     /// 可选的游戏版本列表。
     MarketVersions { request: u64, versions: Vec<String> },
     /// 某个项目的可安装版本列表。

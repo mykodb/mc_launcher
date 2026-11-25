@@ -296,6 +296,40 @@ async fn worker(
                     }
                 });
             }
+            Command::RelationsBackfill {
+                instance_dir,
+                files,
+            } => {
+                let emitter = emitter.clone();
+                let paths = paths.clone();
+                tokio::spawn(async move {
+                    let instance = instance_dir
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    // 一直持有到写完：和安装/删除 mods 的命令互斥，避免关系缓存丢更新。
+                    let _guard = match lock::acquire(&paths, &format!("relations {instance}")).await
+                    {
+                        Ok(guard) => guard,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "relations backfill lock failed");
+                            emitter.send(Event::RelationsBackfilled { added: 0 });
+                            return;
+                        }
+                    };
+                    // sha1 要读整份 jar，别占着 tokio 的异步线程，丢给阻塞线程池。
+                    let cache_dir = paths.cache_dir();
+                    let added = tokio::task::spawn_blocking(move || {
+                        relations_backfill(&instance_dir, &cache_dir, files)
+                    })
+                    .await
+                    .unwrap_or_else(|err| {
+                        tracing::warn!(error = %err, "relations backfill task join failed");
+                        0
+                    });
+                    emitter.send(Event::RelationsBackfilled { added });
+                });
+            }
             Command::CreateInstance {
                 task,
                 name,
@@ -668,8 +702,27 @@ async fn worker(
                 title,
             } => {
                 let emitter = emitter.clone();
+                let paths = paths.clone();
                 tokio::spawn(async move {
-                    match crate::core::market::install_version(&version, &dir).await {
+                    // 实例名就是实例目录名（实例按名字落在 `instances/<name>/`）。
+                    let instance = instance_dir
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "unknown".to_owned());
+                    // 和其他写 mods 的命令拿同一把锁，并一直持有到下载完成、rename
+                    // 进 mods/、关系缓存写完：避免和启停/删除/批量安装并发。
+                    let _guard = match lock::acquire(&paths, &format!("mods {instance}")).await {
+                        Ok(guard) => guard,
+                        Err(err) => {
+                            emitter.send(Event::MarketInstallFailed {
+                                request,
+                                message: err.to_string(),
+                            });
+                            return;
+                        }
+                    };
+                    let tmp_dir = instance_dir.join(".mc_launcher").join("tmp");
+                    match crate::core::market::install_version(&version, &dir, &tmp_dir).await {
                         Ok((path, sha1)) => {
                             let file_name = path
                                 .file_name()
@@ -752,22 +805,33 @@ async fn worker(
                 let emitter = emitter.clone();
                 let paths = paths.clone();
                 tokio::spawn(async move {
-                    let client = match reqwest::Client::builder()
-                        .user_agent(concat!("mc_launcher/", env!("CARGO_PKG_VERSION")))
-                        .timeout(std::time::Duration::from_secs(20))
-                        .build()
-                    {
+                    // 共享进程内唯一的客户端，别每张图标都重新建连接池/TLS 会话。
+                    let client = match crate::core::identify::client() {
                         Ok(client) => client,
-                        Err(_) => return,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "market icon client init failed");
+                            emitter.send(Event::MarketIcon { key, ok: false });
+                            return;
+                        }
                     };
-                    let Ok(bytes) = crate::core::identify::fetch_icon(&client, &url).await else {
-                        return;
+                    let icon = match crate::core::identify::fetch_icon(&client, &url).await {
+                        Ok(bytes) => crate::core::identify::IconImage::decode(&bytes),
+                        Err(err) => {
+                            tracing::warn!(error = %err, key = %key, "market icon fetch failed");
+                            None
+                        }
                     };
-                    let Some(icon) = crate::core::identify::IconImage::decode(&bytes) else {
-                        return;
-                    };
-                    crate::core::identify::save_icon(&paths.cache_dir(), &key, &icon);
-                    emitter.send(Event::MarketIcon { key });
+                    // 成功和失败都要发事件：界面靠它清 `market_icons_pending`，
+                    // 失败还要记住别再重试，不然这张图标会永远卡在「加载中」。
+                    match icon {
+                        Some(icon) => {
+                            crate::core::identify::save_icon(&paths.cache_dir(), &key, &icon);
+                            emitter.send(Event::MarketIcon { key, ok: true });
+                        }
+                        None => {
+                            emitter.send(Event::MarketIcon { key, ok: false });
+                        }
+                    }
                 });
             }
             Command::Cancel { task } => {
@@ -1324,6 +1388,96 @@ pub fn log_file_of(paths: &Paths, name: &str) -> PathBuf {
         .join(format!("{name}.log"))
 }
 
+/// identify 写在磁盘上的身份缓存（只取补关系需要的字段）。
+#[derive(serde::Deserialize)]
+struct CachedIdentity {
+    source: String,
+    project_id: String,
+    name: String,
+    version: String,
+}
+
+/// identify 的缓存文件外层：`{"sha1": ..., "identity": {...}}`。
+#[derive(serde::Deserialize)]
+struct Cached {
+    identity: CachedIdentity,
+}
+
+/// 从 identify 的磁盘缓存里读某个 sha1 对应的身份。
+///
+/// 扫描结果里的身份都经过 `save_cached`，所以只要 `mods/` 里这个 jar
+/// 还认得出来，缓存文件就一定在；缓存过期的判断这里故意不做——补关系用的是
+/// 「曾经认出过什么」，旧身份比没有强。
+fn cached_identity(cache_dir: &Path, sha1: &str) -> Option<CachedIdentity> {
+    let path = cache_dir.join("mods").join(format!("{sha1}.json"));
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<Cached>(&text)
+        .ok()
+        .map(|cached| cached.identity)
+}
+
+/// 把「扫描认出的身份」补进关系缓存。
+///
+/// 界面线程只挑出候选文件名，sha1 在这里读整份 jar 算出来，算完一次性写盘。
+fn relations_backfill(
+    instance_dir: &Path,
+    cache_dir: &Path,
+    files: Vec<(String, PathBuf)>,
+) -> usize {
+    let mut relations = crate::core::relations::Relations::load(instance_dir);
+    let mut changed = false;
+    // 早期版本的跨平台记录没有存 CurseForge slug，标成「没查过」让后台重新匹配。
+    for entry in relations.files.values_mut() {
+        if entry.cross_checked
+            && let Some(cross) = &entry.cross
+            && cross.platform == "curseforge"
+            && cross.slug.is_none()
+        {
+            entry.cross_checked = false;
+            changed = true;
+        }
+    }
+    let mut added = 0usize;
+    for (file_name, path) in files {
+        if relations
+            .files
+            .values()
+            .any(|entry| entry.file_name == file_name)
+        {
+            continue;
+        }
+        let Ok(sha1) = crate::core::identify::sha1_file(&path) else {
+            continue;
+        };
+        if relations.files.contains_key(&sha1) {
+            continue;
+        }
+        let Some(identity) = cached_identity(cache_dir, &sha1) else {
+            continue;
+        };
+        relations.record(crate::core::relations::RelationEntry {
+            platform: identity.source,
+            project_id: identity.project_id,
+            version_id: String::new(),
+            version_name: identity.version,
+            title: identity.name,
+            file_name,
+            sha1,
+            dependencies: Vec::new(),
+            cross: None,
+            cross_checked: false,
+            url: None,
+        });
+        added += 1;
+    }
+    if (changed || added > 0)
+        && let Err(err) = relations.save(instance_dir)
+    {
+        tracing::warn!(error = %err, "failed to save relations");
+    }
+    added
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1335,5 +1489,40 @@ mod tests {
         assert_eq!(tail_lines(&path, 2), vec!["c".to_owned(), "d".to_owned()]);
         assert_eq!(tail_lines(&path, 10).len(), 4);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn relations_backfill_reads_identity_cache() {
+        let root =
+            std::env::temp_dir().join(format!("mc-launcher-backfill-{}", std::process::id()));
+        let instance = root.join("inst");
+        let cache = root.join("cache");
+        let mods = instance.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let jar = mods.join("foo.jar");
+        std::fs::write(&jar, b"not really a jar").unwrap();
+        let sha1 = crate::core::identify::sha1_file(&jar).unwrap();
+        let cache_mods = cache.join("mods");
+        std::fs::create_dir_all(&cache_mods).unwrap();
+        let identity = format!(
+            r#"{{"sha1":"{sha1}","identity":{{"source":"modrinth","project_id":"abc123","name":"Foo","version":"1.0.0","enriched":true}}}}"#
+        );
+        std::fs::write(cache_mods.join(format!("{sha1}.json")), identity).unwrap();
+
+        let files = vec![("foo.jar".to_owned(), jar.clone())];
+        assert_eq!(relations_backfill(&instance, &cache, files), 1);
+        let relations = crate::core::relations::Relations::load(&instance);
+        let entry = relations.files.get(&sha1).expect("should be recorded");
+        assert_eq!(entry.title, "Foo");
+        assert_eq!(entry.platform, "modrinth");
+        assert_eq!(entry.project_id, "abc123");
+        assert_eq!(entry.file_name, "foo.jar");
+
+        // 已经记过的文件不会再算一遍 sha1、也不会重复写。
+        assert_eq!(
+            relations_backfill(&instance, &cache, vec![("foo.jar".to_owned(), jar)]),
+            0
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

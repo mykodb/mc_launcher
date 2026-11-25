@@ -2419,8 +2419,9 @@ fn settings(app: &mut GuiApp, ui: &mut egui::Ui, _instance: &Instance) {
     });
     app.instance_open[1] = open;
 
+    // 防抖：拖滑块时这个函数每帧都会进来，不能每帧都发一次保存命令。
     if changed {
-        app.save_detail();
+        app.mark_detail_dirty();
     }
     if let Some(error) = &app.detail_error {
         ui.add_space(theme::SPACE_2);

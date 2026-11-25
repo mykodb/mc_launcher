@@ -63,6 +63,12 @@ impl VersionFilter {
 /// 内容区窄到这个宽度以下，侧栏收成图标条。
 const COMPACT_RAIL_WIDTH: f32 = 1000.0;
 
+/// 设置写盘防抖：停手超过这么久才真的落盘。
+///
+/// egui 是即时模式，拖一次 `DragValue`/改一个字符都会「变」，每帧写盘会让
+/// 设置页在拖拽时一直抖动（还要跟后台写锁抢）。
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Page {
     #[default]
@@ -367,6 +373,16 @@ pub struct GuiApp {
     pub new_request: u64,
     pub new_error: Option<String>,
     pub config: Config,
+    /// 全局配置改了、还没落盘（防抖，见 [`Self::mark_config_dirty`]）。
+    config_dirty: Option<Instant>,
+    /// 实例设置改了、还没落盘（防抖，见 [`Self::mark_detail_dirty`]）。
+    detail_dirty: Option<Instant>,
+    /// 已经发给后台补写关系的文件名，避免同一批反复发。
+    relations_backfill_sent: HashSet<String>,
+    /// 「跨平台记录没存 slug」的修复是否已经发过，避免反复触发。
+    relations_cross_sent: bool,
+    /// 市场图标下载失败的键：同一会话不再重试，免得一直卡在「加载中」。
+    market_icon_failed: HashSet<String>,
     socket: PathBuf,
     /// 后台线程用它唤醒重绘（元数据/图标流式到达时不再靠定时轮询）。
     ctx: egui::Context,
@@ -493,6 +509,11 @@ impl GuiApp {
             new_request: 0,
             new_error: None,
             config,
+            config_dirty: None,
+            detail_dirty: None,
+            relations_backfill_sent: HashSet::new(),
+            relations_cross_sent: false,
+            market_icon_failed: HashSet::new(),
             socket,
             ctx: cc.egui_ctx.clone(),
             bridge,
@@ -517,6 +538,8 @@ impl GuiApp {
 
     /// 打开实例详情（读 `mc_launcher.toml`；小文件，同步读没问题）。
     pub fn open_instance(&mut self, name: &str) {
+        // 切实例前把上一个实例没落盘的设置先发出去，别把改动带到新实例上。
+        self.flush_detail();
         let dir = crate::core::instance::instance_dir(&self.paths, name);
         match crate::core::instance::load_dir(&dir) {
             Ok(Some(instance)) => {
@@ -534,6 +557,8 @@ impl GuiApp {
     }
 
     pub fn close_detail(&mut self) {
+        // 关掉详情前把实例设置的改动落盘。
+        self.flush_detail();
         self.detail = None;
         self.detail_content = None;
         self.detail_error = None;
@@ -555,17 +580,14 @@ impl GuiApp {
             self.mods_paint = None;
             self.confirm_mods_delete = false;
             self.market = MarketState::default();
-            self.reload_relations();
+            self.relations_backfill_sent.clear();
+            self.relations_cross_sent = false;
             self.market_install = None;
-            self.market.loader = self
-                .detail
-                .as_ref()
-                .map(|instance| instance.loader)
-                .filter(|loader| !loader.is_none());
         }
+        let instance_loader = instance.loader;
         // 目录条目先在界面线程读出来（很便宜），模组再起后台扫描补元数据/项目/图标。
         let entries = crate::gui::modscan::read_entries(&dir, kind);
-        self.scan = if kind == ContentKind::Mods {
+        let scan = if kind == ContentKind::Mods {
             Some(crate::gui::modscan::start(
                 self.ctx.clone(),
                 self.paths.cache_dir(),
@@ -575,8 +597,14 @@ impl GuiApp {
         } else {
             Some(crate::gui::modscan::Scan::empty(entries.clone()))
         };
-
+        // 先换扫描、再按新扫描补关系：反过来的话，刚打开实例的那一次会用上一个
+        // 实例的扫描结果去写当前实例的关系缓存（条目全对不上或干脆漏掉）。
+        self.scan = scan;
         self.detail_content = Some(kind);
+        if kind == ContentKind::Mods {
+            self.market.loader = (!instance_loader.is_none()).then_some(instance_loader);
+            self.reload_relations();
+        }
     }
 
     /// 当前详情实例的 `mods/` 目录。
@@ -971,6 +999,9 @@ impl GuiApp {
     ///
     /// 顺便把「扫描认出的项目」补进缓存：早期装的 jar 没有安装记录，
     /// 但扫描已经知道它属于哪个平台项目，补一条就能标「已安装」。
+    ///
+    /// 这里**不读文件、不算 sha1**：整份 jar 读一遍放在界面线程会把 UI 卡住，
+    /// 候选文件名交给后台线程算完再发事件回来重读。
     pub fn reload_relations(&mut self) {
         let Some(mods_dir) = self.mods_dir() else {
             self.market_installed.clear();
@@ -981,22 +1012,11 @@ impl GuiApp {
             return;
         };
         let instance_dir = instance.dir(&self.paths);
-        let mut relations = crate::core::relations::Relations::load(&instance_dir);
+        let relations = crate::core::relations::Relations::load(&instance_dir);
 
-        let mut added = false;
-        // 早期版本的跨平台记录没有存 CurseForge slug，补不到 slug 就拼不出可点的详情页链接；
-        // 这里把它们标成「没查过」，让后台重新匹配一次。
-        for entry in relations.files.values_mut() {
-            if let Some(cross) = &entry.cross
-                && cross.platform == "curseforge"
-                && cross.slug.is_none()
-            {
-                entry.cross_checked = false;
-                added = true;
-            }
-        }
+        let mut candidates: Vec<String> = Vec::new();
         if let Some(scan) = &self.scan {
-            let known: std::collections::HashSet<String> = relations
+            let known: HashSet<String> = relations
                 .files
                 .values()
                 .map(|entry| entry.file_name.clone())
@@ -1005,35 +1025,43 @@ impl GuiApp {
                 if known.contains(entry.name.as_str()) {
                     continue;
                 }
-                let Some(identity) = scan.source.get(&entry.name) else {
-                    continue;
-                };
-                let Ok(bytes) = std::fs::read(mods_dir.join(&entry.name)) else {
-                    continue;
-                };
-                let sha1 = crate::core::download::sha1_hex(&bytes);
-                if relations.files.contains_key(&sha1) {
+                // 只有「扫描已经认出平台项目」的才值得补，否则白算一次 sha1。
+                if !scan.source.contains_key(&entry.name) {
                     continue;
                 }
-                relations.record(crate::core::relations::RelationEntry {
-                    platform: identity.source.clone(),
-                    project_id: identity.project_id.clone(),
-                    version_id: String::new(),
-                    version_name: identity.version.clone(),
-                    title: identity.name.clone(),
-                    file_name: entry.name.clone(),
-                    sha1,
-                    dependencies: Vec::new(),
-                    cross: None,
-                    cross_checked: false,
-                    url: None,
-                });
-                added = true;
+                candidates.push(entry.name.clone());
             }
         }
-        if added {
-            let _ = relations.save(&instance_dir);
+
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        for name in candidates {
+            if !self.relations_backfill_sent.insert(name.clone()) {
+                continue;
+            }
+            files.push((name.clone(), mods_dir.join(&name)));
         }
+
+        // 早期版本的跨平台记录没有存 CurseForge slug，补不到 slug 就拼不出可点的
+        // 详情页链接；让后台把这类记录标成「没查过」再重新匹配一次。UI 不再自己写盘，
+        // 免得和后台的保存互相覆盖。
+        let cross_outdated = relations.files.values().any(|entry| {
+            entry.cross_checked
+                && entry
+                    .cross
+                    .as_ref()
+                    .is_some_and(|cross| cross.platform == "curseforge" && cross.slug.is_none())
+        });
+        let fix_cross = cross_outdated && !self.relations_cross_sent;
+        if !files.is_empty() || fix_cross {
+            if fix_cross {
+                self.relations_cross_sent = true;
+            }
+            self.bridge.send(Command::RelationsBackfill {
+                instance_dir: instance_dir.clone(),
+                files,
+            });
+        }
+
         self.market_installed = relations
             .by_project()
             .into_iter()
@@ -1161,6 +1189,10 @@ impl GuiApp {
         if self.market_icons.contains_key(key) {
             return;
         }
+        // 这个会话里已经失败过：别再重排队，否一张坏图标会一直转圈。
+        if self.market_icon_failed.contains(key) {
+            return;
+        }
         if !self.market_icons_pending.insert(key.to_owned()) {
             return;
         }
@@ -1198,6 +1230,66 @@ impl GuiApp {
             name,
             edits: Box::new(edits),
         });
+    }
+
+    /// 全局配置改了：先记下来，停手 [`SAVE_DEBOUNCE`] 之后才真的写盘。
+    pub fn mark_config_dirty(&mut self) {
+        self.config_dirty = Some(Instant::now());
+        // 停手之后界面可能不再有帧，得自己约一帧回来落盘。
+        self.ctx.request_repaint_after(SAVE_DEBOUNCE);
+    }
+
+    /// 实例设置改了：同样防抖，真正写盘仍交给 bridge。
+    pub fn mark_detail_dirty(&mut self) {
+        self.detail_dirty = Some(Instant::now());
+        self.ctx.request_repaint_after(SAVE_DEBOUNCE);
+    }
+
+    /// 到点没再改动就落盘；每帧开头调一次。
+    fn tick_dirty(&mut self) {
+        if self
+            .config_dirty
+            .is_some_and(|since| since.elapsed() >= SAVE_DEBOUNCE)
+        {
+            self.flush_config();
+        }
+        if self
+            .detail_dirty
+            .is_some_and(|since| since.elapsed() >= SAVE_DEBOUNCE)
+        {
+            self.flush_detail();
+        }
+    }
+
+    /// 立刻写全局配置（离开设置页、退出前用）。失败只提示，不打断界面。
+    pub fn flush_config(&mut self) {
+        if self.config_dirty.take().is_none() {
+            return;
+        }
+        if let Err(err) = self.config.save(&self.paths.config_file()) {
+            self.notify(format!("保存设置失败：{err}"));
+        }
+    }
+
+    /// 立刻把实例设置的改动发给 bridge（离开实例设置页、切实例、退出前用）。
+    pub fn flush_detail(&mut self) {
+        if self.detail_dirty.take().is_none() {
+            return;
+        }
+        self.save_detail();
+    }
+
+    /// 退出 / 收进托盘前把没写的改动都落盘。
+    fn flush_dirty(&mut self) {
+        self.flush_config();
+        self.flush_detail();
+    }
+
+    /// 现在正停在实例设置表单上（这时改的东西才属于 `detail_edit`）。
+    fn editing_detail_settings(&self) -> bool {
+        self.detail.is_some()
+            && self.detail_content.is_none()
+            && self.detail_tab == DetailTab::Settings
     }
 
     /// 扫描本机 Java：`force` 为假时用磁盘缓存（逐条校验路径还在，10 分钟过期）。
@@ -1712,9 +1804,8 @@ impl GuiApp {
         self.palette = theme.palette();
         theme::apply(ctx, self.palette);
         self.config.theme = theme.key().to_owned();
-        if let Err(err) = self.config.save(&self.paths.config_file()) {
-            self.notify(format!("保存主题设置失败：{err}"));
-        }
+        // 主题切换很轻，但同样走防抖：连点几个主题时只在最后写一次。
+        self.mark_config_dirty();
     }
 
     fn handle_events(&mut self) {
@@ -1918,8 +2009,14 @@ impl GuiApp {
                         install.error = Some(message);
                     }
                 }
-                Event::MarketIcon { key } => {
+                Event::MarketIcon { key, ok } => {
                     self.market_icons_pending.remove(&key);
+                    if !ok {
+                        // 失败也要清 pending，并记住别再为重试；图标位显示占位即可。
+                        self.market_icon_failed.insert(key);
+                        continue;
+                    }
+                    self.market_icon_failed.remove(&key);
                     if self.market_icons.contains_key(&key) {
                         continue;
                     }
@@ -1935,6 +2032,13 @@ impl GuiApp {
                             egui::TextureOptions::LINEAR,
                         );
                         self.market_icons.insert(key, texture);
+                    }
+                }
+                Event::RelationsBackfilled { .. } => {
+                    // 后台已经把认出的身份补进关系缓存（sha1 是它算的），
+                    // 这里只从磁盘重读一次，很快，界面不再自己读 jar。
+                    if self.detail.is_some() && self.detail_content == Some(ContentKind::Mods) {
+                        self.reload_relations();
                     }
                 }
                 Event::Manifest { versions, error } => {
@@ -1986,6 +2090,9 @@ impl GuiApp {
                     self.notify("设置已保存".to_owned());
                 }
                 Event::InstanceSaveFailed(text) => {
+                    // 详情页里显示在表单下方；离开页面后也要在状态条上留一句，
+                    // 不然防抖落盘失败会完全看不见。
+                    self.notify(format!("保存设置失败：{text}"));
                     self.detail_error = Some(text);
                 }
                 Event::InstanceCreateFailed(text) => {
@@ -2103,6 +2210,8 @@ impl GuiApp {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             self.hidden = true;
+            // 收进托盘之后就没帧了，没落盘的设置现在必须写掉。
+            self.flush_dirty();
         }
     }
 
@@ -2826,6 +2935,8 @@ impl eframe::App for GuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.quit {
+            // 退出前把防抖里还压着的设置写掉。
+            self.flush_dirty();
             super::single_instance::shutdown(&self.socket);
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
@@ -2833,6 +2944,8 @@ impl eframe::App for GuiApp {
 
         self.handle_window_signals(&ctx);
         self.handle_events();
+        // 停手超过防抖窗口就把设置落盘。
+        self.tick_dirty();
         self.poll_java_pick();
         self.poll_modpack_pick();
         if let Some(scan) = &mut self.scan {
@@ -2852,6 +2965,9 @@ impl eframe::App for GuiApp {
         self.request_project_urls();
         super::tasks::prune(&mut self.tasks, Instant::now());
         self.refresh_logs();
+        // 记下这帧开始时的位置，画完看有没有离开设置页（离开就立刻落盘）。
+        let page_before = self.page;
+        let editing_detail_before = self.editing_detail_settings();
         self.handle_keys(&ctx);
 
         self.draw_rail(ui);
@@ -2890,9 +3006,20 @@ impl eframe::App for GuiApp {
         if self.running_tasks() > 0 {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
+
+        // 离开设置页 / 实例设置表单：立刻把防抖里的改动落盘，别留到下次进来。
+        if page_before == Page::Settings && self.page != Page::Settings {
+            self.flush_config();
+        }
+        if editing_detail_before && !self.editing_detail_settings() {
+            self.flush_detail();
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&glow::Context>) {
+        // 兜底：正常退出路径应该已经 flush 过（实例设置的写盘在后台线程，
+        // 这里发出命令后进程可能马上结束，只保证尽力而为）。
+        self.flush_dirty();
         super::single_instance::shutdown(&self.socket);
     }
 }

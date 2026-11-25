@@ -81,12 +81,28 @@ struct MissRecord {
     at: u64,
 }
 
+/// 进程内共享的 HTTP 客户端。`reqwest::Client` 自带连接池，每次新建等于把
+/// 连接池和 TLS 会话全部丢掉；市场图标一连就是几十张，必须复用同一个。
+static SHARED_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
 /// 客户端：超时比默认可疑的长一点，镜像冷查询慢。
+///
+/// 返回的是共享客户端的克隆（`reqwest::Client` 克隆很便宜，内部 Arc 同一份
+/// 连接池），可以放心在多个任务里各持一份。
 pub fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    if let Some(client) = SHARED_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .timeout(REQUEST_TIMEOUT)
-        .build()?)
+        .build()?;
+    // 并发初始化时后到的 set 会失败，用先到的那个即可（配置完全一样）。
+    let _ = SHARED_CLIENT.set(built);
+    SHARED_CLIENT
+        .get()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("shared http client was not initialized"))
 }
 
 /// 整个文件算 sha1（小写十六进制）。

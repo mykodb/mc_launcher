@@ -165,8 +165,10 @@ pub fn show(app: &mut GuiApp, ui: &mut egui::Ui) {
             app.settings_open[3] = open;
         });
 
-    if config_changed && let Err(err) = app.config.save(&app.paths.config_file()) {
-        app.notify(format!("保存失败：{err}"));
+    // 不在这里直接写盘：拖 DragValue / 连续输入时每帧都会「变」，
+    // 交给 GuiApp 的防抖，停手 500ms 后写一次。
+    if config_changed {
+        app.mark_config_dirty();
     }
 
     if app.java_add_open {

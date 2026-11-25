@@ -9,7 +9,11 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use futures_util::StreamExt;
+use sha1::{Digest, Sha1};
+use tokio::io::AsyncWriteExt;
 
+use crate::core::download::hex_lower;
 use crate::core::instance::LoaderKind;
 use crate::core::paths::safe_file_name;
 
@@ -71,7 +75,12 @@ pub enum MarketSort {
 }
 
 impl MarketSort {
-    pub const ALL: [Self; 4] = [Self::Relevance, Self::Downloads, Self::Updated, Self::Newest];
+    pub const ALL: [Self; 4] = [
+        Self::Relevance,
+        Self::Downloads,
+        Self::Updated,
+        Self::Newest,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -181,8 +190,7 @@ where
                     status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
                 if retryable && attempt < 1 {
                     last = Some(format!("HTTP {status}"));
-                    tokio::time::sleep(std::time::Duration::from_millis(250 * (attempt + 1)))
-                        .await;
+                    tokio::time::sleep(std::time::Duration::from_millis(250 * (attempt + 1))).await;
                     continue;
                 }
                 return Ok(response);
@@ -272,17 +280,18 @@ async fn search_modrinth(client: &reqwest::Client, query: &MarketQuery) -> Resul
     let limit = query.limit.to_string();
     let offset = query.offset.to_string();
 
-    let response = send_retry(|| {
-        client
-            .get(format!("{MODRINTH_BASE}/v2/search"))
-            .query(&[
+    let response = send_retry(
+        || {
+            client.get(format!("{MODRINTH_BASE}/v2/search")).query(&[
                 ("query", query.search.as_str()),
                 ("facets", facets.as_str()),
                 ("index", query.sort.modrinth_index()),
                 ("limit", limit.as_str()),
                 ("offset", offset.as_str()),
             ])
-    }, 2)
+        },
+        2,
+    )
     .await?;
     if !response.status().is_success() {
         anyhow::bail!("modrinth search failed: HTTP {}", response.status());
@@ -319,7 +328,10 @@ async fn search_modrinth(client: &reqwest::Client, query: &MarketQuery) -> Resul
                     .get("icon_url")
                     .and_then(|icon| icon.as_str())
                     .map(|icon| icon.to_owned()),
-                downloads: hit.get("downloads").and_then(|value| value.as_u64()).unwrap_or(0),
+                downloads: hit
+                    .get("downloads")
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(0),
                 categories: hit
                     .get("display_categories")
                     .and_then(|value| value.as_array())
@@ -351,7 +363,10 @@ async fn search_curseforge(client: &reqwest::Client, query: &MarketQuery) -> Res
     let mut params: Vec<(String, String)> = vec![
         ("gameId".to_owned(), "432".to_owned()),
         ("classId".to_owned(), CURSEFORGE_CLASS_MODS.to_string()),
-        ("sortField".to_owned(), query.sort.curseforge_field().to_owned()),
+        (
+            "sortField".to_owned(),
+            query.sort.curseforge_field().to_owned(),
+        ),
         ("sortOrder".to_owned(), "desc".to_owned()),
         ("pageSize".to_owned(), query.limit.to_string()),
         ("index".to_owned(), query.offset.to_string()),
@@ -374,17 +389,23 @@ async fn search_curseforge(client: &reqwest::Client, query: &MarketQuery) -> Res
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
 
-    let response = send_retry(|| {
-        client
-            .get(format!("{CURSEFORGE_BASE}/v1/mods/search"))
-            .query(&borrowed)
-            .timeout(CURSEFORGE_TIMEOUT)
-    }, 1)
+    let response = send_retry(
+        || {
+            client
+                .get(format!("{CURSEFORGE_BASE}/v1/mods/search"))
+                .query(&borrowed)
+                .timeout(CURSEFORGE_TIMEOUT)
+        },
+        1,
+    )
     .await?;
     if !response.status().is_success() {
         anyhow::bail!("curseforge search failed: HTTP {}", response.status());
     }
-    let body: serde_json::Value = response.json().await.context("bad curseforge search body")?;
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .context("bad curseforge search body")?;
     let list = body
         .get("data")
         .and_then(|data| data.as_array())
@@ -433,7 +454,10 @@ async fn search_curseforge(client: &reqwest::Client, query: &MarketQuery) -> Res
                     .map(|list| {
                         list.iter()
                             .filter_map(|value| {
-                                value.get("name").and_then(|name| name.as_str()).map(|name| name.to_owned())
+                                value
+                                    .get("name")
+                                    .and_then(|name| name.as_str())
+                                    .map(|name| name.to_owned())
                             })
                             .collect()
                     })
@@ -468,17 +492,61 @@ pub struct UnifiedCategory {
 
 /// 统一类别表，顺序就是面板里的展示顺序。
 pub const UNIFIED_CATEGORIES: [UnifiedCategory; 11] = [
-    UnifiedCategory { label: "科技", modrinth: "technology", curseforge: 412 },
-    UnifiedCategory { label: "魔法", modrinth: "magic", curseforge: 419 },
-    UnifiedCategory { label: "冒险", modrinth: "adventure", curseforge: 422 },
-    UnifiedCategory { label: "装备", modrinth: "equipment", curseforge: 434 },
-    UnifiedCategory { label: "食物", modrinth: "food", curseforge: 436 },
-    UnifiedCategory { label: "装饰", modrinth: "decoration", curseforge: 424 },
-    UnifiedCategory { label: "存储", modrinth: "storage", curseforge: 420 },
-    UnifiedCategory { label: "世界", modrinth: "worldgen", curseforge: 406 },
-    UnifiedCategory { label: "实用", modrinth: "utility", curseforge: 5191 },
-    UnifiedCategory { label: "优化", modrinth: "optimization", curseforge: 6814 },
-    UnifiedCategory { label: "前置库", modrinth: "library", curseforge: 421 },
+    UnifiedCategory {
+        label: "科技",
+        modrinth: "technology",
+        curseforge: 412,
+    },
+    UnifiedCategory {
+        label: "魔法",
+        modrinth: "magic",
+        curseforge: 419,
+    },
+    UnifiedCategory {
+        label: "冒险",
+        modrinth: "adventure",
+        curseforge: 422,
+    },
+    UnifiedCategory {
+        label: "装备",
+        modrinth: "equipment",
+        curseforge: 434,
+    },
+    UnifiedCategory {
+        label: "食物",
+        modrinth: "food",
+        curseforge: 436,
+    },
+    UnifiedCategory {
+        label: "装饰",
+        modrinth: "decoration",
+        curseforge: 424,
+    },
+    UnifiedCategory {
+        label: "存储",
+        modrinth: "storage",
+        curseforge: 420,
+    },
+    UnifiedCategory {
+        label: "世界",
+        modrinth: "worldgen",
+        curseforge: 406,
+    },
+    UnifiedCategory {
+        label: "实用",
+        modrinth: "utility",
+        curseforge: 5191,
+    },
+    UnifiedCategory {
+        label: "优化",
+        modrinth: "optimization",
+        curseforge: 6814,
+    },
+    UnifiedCategory {
+        label: "前置库",
+        modrinth: "library",
+        curseforge: 421,
+    },
 ];
 
 /// 某个平台支持的全部统一类别。
@@ -508,12 +576,7 @@ pub async fn game_versions() -> Result<Vec<String>> {
     }
     let body = response.text().await.context("game version read failed")?;
     let mut list: Vec<(String, String)> = serde_json::from_str::<Vec<serde_json::Value>>(&body)
-        .with_context(|| {
-            format!(
-                "bad game version body: {}",
-                &body[..body.len().min(200)]
-            )
-        })?
+        .with_context(|| format!("bad game version body: {}", &body[..body.len().min(200)]))?
         .into_iter()
         .filter_map(|value| {
             if value.get("version_type").and_then(|kind| kind.as_str()) != Some("release") {
@@ -578,10 +641,8 @@ pub async fn project_versions(
     let client = client()?;
     let mut versions = match platform {
         MarketPlatform::Modrinth => {
-            let mut params: Vec<(String, String)> = vec![(
-                "game_versions".to_owned(),
-                format!("[\"{game_version}\"]"),
-            )];
+            let mut params: Vec<(String, String)> =
+                vec![("game_versions".to_owned(), format!("[\"{game_version}\"]"))];
             if let Some(slug) = loader.and_then(loader_slug) {
                 params.push(("loaders".to_owned(), format!("[\"{slug}\"]")));
             }
@@ -721,48 +782,136 @@ pub async fn project_versions(
     Ok(versions)
 }
 
-/// 下载一个版本并落进实例的 `mods/`，返回落盘路径。
-pub async fn install_version(version: &MarketVersion, mods_dir: &Path) -> Result<(PathBuf, String)> {
+/// 下载一个版本并落进实例的 `mods/`，返回落盘路径和实际 sha1。
+///
+/// 响应体边收边写 `tmp_dir` 下的 `<文件名>.part`，顺带增量算 sha1，不整份读进
+/// 内存；写完 `sync_all`、和版本声明的 sha1 比对通过后才 rename 进 `mods/`。
+/// `tmp_dir` 传实例的 `<instance>/.mc_launcher/tmp`，和 `mods/` 同文件系统，
+/// rename 才是原子的。并发保护由调用方负责（先拿 mods 数据锁）。
+pub async fn install_version(
+    version: &MarketVersion,
+    mods_dir: &Path,
+    tmp_dir: &Path,
+) -> Result<(PathBuf, String)> {
     // 平台返回的文件名只能当单个文件名用，不能借 `/`、`..` 写到 mods/ 外面。
     let file_name = safe_file_name(&version.file_name)
         .with_context(|| format!("下载文件名非法：{}", version.file_name))?;
+    std::fs::create_dir_all(mods_dir)
+        .with_context(|| format!("创建目录失败：{}", mods_dir.display()))?;
+    let target = mods_dir.join(&file_name);
+    // 先查一次：目标已存在就没必要把几十 MB 下下来。
+    ensure_target_absent(&target, &file_name)?;
+    std::fs::create_dir_all(tmp_dir)
+        .with_context(|| format!("创建临时目录失败：{}", tmp_dir.display()))?;
+    // 临时文件放在实例目录的 .mc_launcher/tmp 下，不要污染 mods/（那里会被当成模组扫描，
+    // 下载失败时还会留下垃圾）。
+    let temp = tmp_dir.join(format!("{file_name}.part"));
+    // 报错返回、任务被取消（future 被 drop）都靠它清掉半截文件。
+    let mut guard = TempGuard::new(temp.clone());
+
     let client = download_client()?;
     let response = client
         .get(&version.download_url)
         .send()
         .await
-        .with_context(|| format!("下载失败：{}", version.download_url))?;
-    if !response.status().is_success() {
-        bail!("下载失败：HTTP {}", response.status());
+        .with_context(|| format!("下载模组失败：{}", version.download_url))?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("下载模组失败：{file_name} 返回 HTTP {status}，请稍后重试。");
     }
-    let bytes = response.bytes().await.context("下载响应读取失败")?;
-    let actual = crate::core::download::sha1_hex(&bytes);
-    if let Some(expected) = &version.sha1
+    let (_, actual) = stream_to_temp(response.bytes_stream(), &temp)
+        .await
+        .with_context(|| format!("下载模组失败：{file_name}"))?;
+    verify_sha1(&actual, version.sha1.as_deref(), &file_name)?;
+
+    // 下载期间目标可能被别的操作创建出来（虽然调用方持锁，仍再查一次兜底）：
+    // rename 之前确认不存在，不能悄悄覆盖用户已有的同名文件。
+    ensure_target_absent(&target, &file_name)?;
+    tokio::fs::rename(&temp, &target)
+        .await
+        .with_context(|| format!("改名失败：{} -> {}", temp.display(), target.display()))?;
+    guard.disarm();
+    Ok((target, actual))
+}
+
+/// 目标已存在时报一条能直接指导用户处理的错误。
+fn ensure_target_absent(target: &Path, file_name: &str) -> Result<()> {
+    if target.exists() {
+        bail!("安装失败：{file_name} 已存在同名文件，先删除或改名再装。");
+    }
+    Ok(())
+}
+
+/// 和版本声明的 sha1 比对；版本没声明就跳过校验。
+fn verify_sha1(actual: &str, expected: Option<&str>, file_name: &str) -> Result<()> {
+    if let Some(expected) = expected
         && !actual.eq_ignore_ascii_case(expected)
     {
-        bail!("文件校验失败（sha1 不一致），可能下载不完整，请重试。");
+        bail!("文件校验失败（sha1 不一致），可能下载不完整，请重试：{file_name}");
     }
-    std::fs::create_dir_all(mods_dir)
-        .with_context(|| format!("创建目录失败：{}", mods_dir.display()))?;
-    let target = mods_dir.join(&file_name);
-    if target.exists() {
-        bail!("{} 已经存在，先删掉或改名再装。", file_name);
+    Ok(())
+}
+
+/// 把响应体分块写进 `temp` 并增量算 sha1，返回（字节数，sha1 十六进制串）。
+///
+/// 泛型是为了单测能直接喂一个内存里的块流，不必起 HTTP 服务。
+async fn stream_to_temp<S, B, E>(stream: S, temp: &Path) -> Result<(u64, String)>
+where
+    S: futures_util::Stream<Item = std::result::Result<B, E>>,
+    B: AsRef<[u8]>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let mut file = tokio::fs::File::create(temp)
+        .await
+        .with_context(|| format!("创建临时文件失败：{}", temp.display()))?;
+    let mut hasher = Sha1::new();
+    let mut written = 0u64;
+    let mut stream = std::pin::pin!(stream);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(anyhow::Error::new)
+            .context("下载响应读取失败")?;
+        let bytes = chunk.as_ref();
+        file.write_all(bytes)
+            .await
+            .with_context(|| format!("写临时文件失败：{}", temp.display()))?;
+        hasher.update(bytes);
+        written += bytes.len() as u64;
     }
-    // 临时文件放在实例目录的 .mc_launcher/tmp 下，不要污染 mods/（那里会被当成模组扫描，
-    // 下载失败时还会留下垃圾）。和 mods/ 同一文件系统，rename 仍然是原子替换。
-    let instance_dir = mods_dir.parent().unwrap_or(mods_dir);
-    let temp_dir = instance_dir.join(".mc_launcher").join("tmp");
-    std::fs::create_dir_all(&temp_dir)
-        .with_context(|| format!("创建临时目录失败：{}", temp_dir.display()))?;
-    let temp = temp_dir.join(format!("{file_name}.part"));
-    std::fs::write(&temp, &bytes)
-        .with_context(|| format!("写临时文件失败：{}", temp.display()))?;
-    if let Err(err) = std::fs::rename(&temp, &target) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(err)
-            .with_context(|| format!("改名失败：{} -> {}", temp.display(), target.display()));
+    file.flush()
+        .await
+        .with_context(|| format!("刷新临时文件失败：{}", temp.display()))?;
+    // 落盘后再校验/rename：进程现在就崩，mods/ 里也不会出现半截 jar。
+    file.sync_all()
+        .await
+        .with_context(|| format!("临时文件刷盘失败：{}", temp.display()))?;
+    Ok((written, hex_lower(hasher.finalize().as_slice())))
+}
+
+/// 临时文件守卫：正常 rename 进 `mods/` 后 [`disarm`](TempGuard::disarm)，
+/// 其余路径（报错返回、future 被取消 drop）都在 Drop 里把半截文件删掉。
+struct TempGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
     }
-    Ok((target, actual))
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            // Drop 里不能 await；删一个小文件用同步接口，代价可以忽略。
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// 下载文件用的大超时客户端（模组 jar 可能上百 MB）。
@@ -819,9 +968,9 @@ pub async fn project_page(platform: &str, project_id: &str) -> Result<Option<Str
 pub fn project_page_url(platform: &str, project_id: &str, slug: Option<&str>) -> Option<String> {
     match platform {
         "modrinth" => Some(format!("https://modrinth.com/mod/{project_id}")),
-        "curseforge" => slug.map(|slug| {
-            format!("https://www.curseforge.com/minecraft/mc-mods/{slug}")
-        }),
+        "curseforge" => {
+            slug.map(|slug| format!("https://www.curseforge.com/minecraft/mc-mods/{slug}"))
+        }
         _ => None,
     }
 }
@@ -841,7 +990,10 @@ async fn modrinth_author_of(
         2,
     )
     .await?;
-    let text = response.text().await.context("读取 Modrinth 搜索结果失败")?;
+    let text = response
+        .text()
+        .await
+        .context("读取 Modrinth 搜索结果失败")?;
     let json: serde_json::Value =
         serde_json::from_str(&text).context("解析 Modrinth 搜索结果失败")?;
     let hits = json["hits"].as_array();
@@ -924,7 +1076,10 @@ pub async fn cross_link(
                 1,
             )
             .await?;
-            let text = response.text().await.context("读取 CurseForge 搜索结果失败")?;
+            let text = response
+                .text()
+                .await
+                .context("读取 CurseForge 搜索结果失败")?;
             let json: serde_json::Value =
                 serde_json::from_str(&text).context("解析 CurseForge 搜索结果失败")?;
             let Some(items) = json["data"].as_array() else {
@@ -961,7 +1116,10 @@ pub async fn cross_link(
                 2,
             )
             .await?;
-            let text = response.text().await.context("读取 Modrinth 搜索结果失败")?;
+            let text = response
+                .text()
+                .await
+                .context("读取 Modrinth 搜索结果失败")?;
             let json: serde_json::Value =
                 serde_json::from_str(&text).context("解析 Modrinth 搜索结果失败")?;
             let Some(hits) = json["hits"].as_array() else {
@@ -983,5 +1141,74 @@ pub async fn cross_link(
             }
             Ok(None)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 每个用例一个独立临时目录（不依赖项目里的测试设施）。
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("mc-launcher-market-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn stream_to_temp_hashes_chunk_by_chunk() {
+        let dir = temp_dir("stream");
+        let temp = dir.join("demo.jar.part");
+        let whole: &[u8] = b"modrinth jar bytes, split into uneven chunks";
+        // 不等长分块：验证写盘内容完整、增量 sha1 和整段两次算一致。
+        let chunks: Vec<std::result::Result<&[u8], std::io::Error>> =
+            vec![Ok(&whole[..3]), Ok(&whole[3..10]), Ok(&whole[10..])];
+        let (written, actual) = stream_to_temp(futures_util::stream::iter(chunks), &temp)
+            .await
+            .unwrap();
+        assert_eq!(written, whole.len() as u64);
+        assert_eq!(std::fs::read(&temp).unwrap(), whole);
+        assert_eq!(actual, crate::core::download::sha1_hex(whole));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_target_is_rejected_with_clear_message() {
+        let dir = temp_dir("exists");
+        let target = dir.join("sodium.jar");
+        std::fs::write(&target, b"old").unwrap();
+        let err = ensure_target_absent(&target, "sodium.jar").unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("已存在同名文件，先删除或改名"),
+            "unexpected message: {message}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha1_verification_handles_mismatch_and_missing() {
+        assert!(verify_sha1("aaaa", Some("bbbb"), "demo.jar").is_err());
+        // 大小写不同算一致；版本没声明 sha1 就不校验。
+        assert!(verify_sha1("ABCD", Some("abcd"), "demo.jar").is_ok());
+        assert!(verify_sha1("anything", None, "demo.jar").is_ok());
+    }
+
+    #[test]
+    fn temp_guard_cleans_up_unless_disarmed() {
+        let dir = temp_dir("guard");
+        let path = dir.join("demo.jar.part");
+        std::fs::write(&path, b"half").unwrap();
+        drop(TempGuard::new(path.clone()));
+        assert!(!path.exists(), "armed guard should remove the temp file");
+
+        std::fs::write(&path, b"done").unwrap();
+        let mut guard = TempGuard::new(path.clone());
+        guard.disarm();
+        drop(guard);
+        assert!(path.exists(), "disarmed guard must keep the file");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
