@@ -20,6 +20,7 @@ use tracing::{debug, info, warn};
 
 use crate::core::config::{Paths, atomic_write};
 use crate::core::download::{DownloadItem, Downloader};
+use crate::core::paths::safe_component;
 use crate::core::platform::Platform;
 use crate::core::progress::Stage;
 
@@ -117,12 +118,16 @@ pub fn platform_key(platform: Platform) -> &'static str {
 }
 
 /// 运行时安装目录：`<data>/runtimes/<component>/<平台>-<架构>`。
-pub fn runtime_dir(paths: &Paths, component: &str, platform: Platform) -> PathBuf {
-    paths.runtimes_dir().join(component).join(format!(
+///
+/// `component` 来自远程清单 / 版本 json，必须是干净的单段目录名；
+/// 不合法时返回错误，绝不静默换成别的目录。
+pub fn runtime_dir(paths: &Paths, component: &str, platform: Platform) -> Result<PathBuf> {
+    let component = safe_component(component)?;
+    Ok(paths.runtimes_dir().join(component).join(format!(
         "{}-{}",
         platform.os_name(),
         platform.arch_name()
-    ))
+    )))
 }
 
 /// 已经装好（`release` 和 `bin/java` 都在）。
@@ -227,7 +232,7 @@ pub async fn ensure_runtime(
         .first()
         .with_context(|| format!("{key} / {component} has no entries"))?;
 
-    let dir = runtime_dir(paths, component, platform);
+    let dir = runtime_dir(paths, component, platform)?;
     if is_installed(&dir, platform) && dir.join(LAYOUT_MARKER).is_file() {
         info!(component, dir = %dir.display(), "runtime already installed, skipping");
         return Ok(dir);
@@ -600,10 +605,34 @@ mod tests {
             &paths,
             "jre-legacy",
             Platform::detect("linux", "x86_64").unwrap(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             dir,
             PathBuf::from("/tmp/d/runtimes/jre-legacy/linux-x86_64")
         );
+    }
+
+    #[test]
+    fn runtime_dir_rejects_unsafe_component() {
+        let paths = Paths {
+            config_dir: PathBuf::from("/tmp/c"),
+            data_dir: PathBuf::from("/tmp/d"),
+        };
+        let platform = Platform::detect("linux", "x86_64").unwrap();
+        for component in [
+            "",
+            ".",
+            "..",
+            "../jre",
+            "jre/legacy",
+            "jre\\legacy",
+            "jre legacy",
+        ] {
+            assert!(
+                runtime_dir(&paths, component, platform).is_err(),
+                "{component:?} should be rejected"
+            );
+        }
     }
 }

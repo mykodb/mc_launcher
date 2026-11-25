@@ -25,6 +25,7 @@ use crate::core::download::{DownloadItem, Downloader};
 use crate::core::install::{self, client_jar_path_for};
 use crate::core::java;
 use crate::core::meta;
+use crate::core::paths::{safe_file_name, safe_join};
 use crate::core::platform::Platform;
 use crate::core::progress::{GameStream, Progress, Reporter, Stage};
 use crate::core::runtime;
@@ -286,12 +287,20 @@ pub fn natives_plan(
             .as_ref()
             .map(|extract| extract.exclude.clone())
             .unwrap_or_default();
+        // 库路径同样来自远程 json：natives 包要解到 libraries/ 下，先校验再说。
+        let dest = match safe_join(&paths.libraries_dir(), &relative.to_string_lossy()) {
+            Ok(dest) => dest,
+            Err(err) => {
+                warn!(name = %library.name, "natives archive path is unsafe, skipping: {err}");
+                continue;
+            }
+        };
         plan.push((
             DownloadItem::new(
                 download.url.clone(),
                 download.sha1.clone(),
                 download.size,
-                paths.libraries_dir().join(relative),
+                dest,
             ),
             excludes,
         ));
@@ -663,11 +672,14 @@ pub async fn prepare_with(
     let log_config = match &json.logging {
         Some(logging) if !logging.client.file.url.is_empty() => {
             let file = &logging.client.file;
+            // `file.id` 是远程给的字符串，只能当单个文件名用。
+            let file_name = safe_file_name(&file.id)
+                .with_context(|| format!("log4j 配置文件名非法：{}", file.id))?;
             let dest = paths
                 .data_dir
                 .join("assets")
                 .join("log_configs")
-                .join(&file.id);
+                .join(&file_name);
             downloader
                 .download_file(&DownloadItem::new(
                     file.url.clone(),

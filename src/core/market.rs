@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::core::instance::LoaderKind;
+use crate::core::paths::safe_file_name;
 
 /// CurseForge 那套接口的根地址（MCIM 镜像，不需要 key）。
 const CURSEFORGE_BASE: &str = "https://mod.mcimirror.top/curseforge";
@@ -722,6 +723,9 @@ pub async fn project_versions(
 
 /// 下载一个版本并落进实例的 `mods/`，返回落盘路径。
 pub async fn install_version(version: &MarketVersion, mods_dir: &Path) -> Result<(PathBuf, String)> {
+    // 平台返回的文件名只能当单个文件名用，不能借 `/`、`..` 写到 mods/ 外面。
+    let file_name = safe_file_name(&version.file_name)
+        .with_context(|| format!("下载文件名非法：{}", version.file_name))?;
     let client = download_client()?;
     let response = client
         .get(&version.download_url)
@@ -740,12 +744,9 @@ pub async fn install_version(version: &MarketVersion, mods_dir: &Path) -> Result
     }
     std::fs::create_dir_all(mods_dir)
         .with_context(|| format!("创建目录失败：{}", mods_dir.display()))?;
-    let target = mods_dir.join(&version.file_name);
+    let target = mods_dir.join(&file_name);
     if target.exists() {
-        bail!(
-            "{} 已经存在，先删掉或改名再装。",
-            version.file_name
-        );
+        bail!("{} 已经存在，先删掉或改名再装。", file_name);
     }
     // 临时文件放在实例目录的 .mc_launcher/tmp 下，不要污染 mods/（那里会被当成模组扫描，
     // 下载失败时还会留下垃圾）。和 mods/ 同一文件系统，rename 仍然是原子替换。
@@ -753,7 +754,7 @@ pub async fn install_version(version: &MarketVersion, mods_dir: &Path) -> Result
     let temp_dir = instance_dir.join(".mc_launcher").join("tmp");
     std::fs::create_dir_all(&temp_dir)
         .with_context(|| format!("创建临时目录失败：{}", temp_dir.display()))?;
-    let temp = temp_dir.join(format!("{}.part", version.file_name));
+    let temp = temp_dir.join(format!("{file_name}.part"));
     std::fs::write(&temp, &bytes)
         .with_context(|| format!("写临时文件失败：{}", temp.display()))?;
     if let Err(err) = std::fs::rename(&temp, &target) {

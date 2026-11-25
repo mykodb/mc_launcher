@@ -17,6 +17,7 @@ use tracing::{info, warn};
 
 use super::{OverrideSet, Pack, PackFile, PackKind};
 use crate::core::instance::LoaderKind;
+use crate::core::paths::safe_file_name;
 
 /// 镜像的批量查询端点（只读、免 key）。
 const FILES_ENDPOINT: &str = "https://mod.mcimirror.top/curseforge/v1/mods/files";
@@ -153,8 +154,11 @@ pub async fn parse(
             missing.push(api.file_name.clone());
             continue;
         };
+        // CF 返回的 `file_name` 是远程数据，只允许当单个文件名，不能带路径分隔符。
+        let file_name = safe_file_name(&api.file_name)
+            .with_context(|| format!("CurseForge 返回的文件名非法：{}", api.file_name))?;
         files.push(PackFile {
-            path: format!("mods/{}", api.file_name),
+            path: format!("mods/{file_name}"),
             url,
             sha1: api
                 .hashes

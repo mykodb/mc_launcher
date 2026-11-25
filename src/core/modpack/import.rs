@@ -17,6 +17,7 @@ use super::{OverrideSet, Pack, PackKind};
 use crate::core::config::{Config, Paths, atomic_write};
 use crate::core::download::{DownloadItem, Downloader};
 use crate::core::instance::{self, CreateOptions, LoaderKind};
+use crate::core::paths::safe_join;
 use crate::core::platform::Platform;
 use crate::core::progress::Stage;
 
@@ -178,7 +179,9 @@ pub async fn import(
 fn download_items(dir: &Path, pack: &Pack) -> Result<Vec<DownloadItem>> {
     let mut items = Vec::with_capacity(pack.files.len());
     for file in &pack.files {
-        let dest = dir.join(&file.path);
+        // `file.path` 来自整合包（远程 manifest / CF 接口），落盘前统一校验。
+        let dest = safe_join(dir, &file.path)
+            .with_context(|| format!("整合包里的文件路径非法：{}", file.path))?;
         items.push(DownloadItem::new(
             file.url.clone(),
             file.sha1.clone().unwrap_or_default(),

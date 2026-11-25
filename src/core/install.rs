@@ -11,6 +11,7 @@ use tracing::{info, warn};
 use crate::core::config::{Paths, atomic_write};
 use crate::core::download::{DownloadItem, DownloadSummary, Downloader, sha1_hex};
 use crate::core::meta::VersionManifest;
+use crate::core::paths::safe_join;
 use crate::core::platform::Platform;
 use crate::core::progress::Stage;
 use crate::core::version::{Features, VersionJson};
@@ -161,11 +162,20 @@ pub fn build_items(
         } else {
             artifact.url.clone()
         };
+        // `artifact.path` 来自远程版本 json，拼盘前必须校验，不能让它用
+        // `..` / 绝对路径 / 盘符把文件写到 libraries/ 外面。
+        let dest = match safe_join(&paths.libraries_dir(), &relative.to_string_lossy()) {
+            Ok(dest) => dest,
+            Err(err) => {
+                warn!(name = %library.name, "library path is unsafe, skipping: {err}");
+                continue;
+            }
+        };
         items.push(DownloadItem::new(
             url,
             artifact.sha1.clone(),
             artifact.size,
-            paths.libraries_dir().join(&relative),
+            dest,
         ));
     }
 

@@ -24,6 +24,7 @@ pub mod meta;
 pub mod market;
 pub mod relations;
 pub mod modpack;
+pub mod paths;
 pub mod mods;
 pub mod platform;
 pub mod progress;

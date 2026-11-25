@@ -396,11 +396,25 @@ impl Library {
         if parts.len() < 3 {
             return None;
         }
-        let group = parts[0].replace('.', "/");
+        let group = parts[0];
         let artifact = parts[1];
         let version = parts[2];
         // 坐标自带第五段时（`g:a:v:classifier`），以坐标为准。
         let classifier = classifier.or_else(|| parts.get(3).copied());
+        // 坐标来自远程 json：任何一段带 `..`（或路径分隔符）都可能让
+        // `group` 的 `.`→`/` 替换拼出绝对路径 / 越界路径，整条坐标判为不可用。
+        let segments = [Some(group), Some(artifact), Some(version), classifier];
+        if segments.into_iter().flatten().any(|segment| {
+            segment.is_empty() || segment.contains("..") || segment.contains(['/', '\\'])
+        }) {
+            return None;
+        }
+        // `group` 里出现空段（`.a` / `a.` / `a..b`）时，替换会多出 `/` 开头，
+        // 同样要拒绝；正常的 `com.example` 不受影响。
+        if group.split('.').any(str::is_empty) {
+            return None;
+        }
+        let group = group.replace('.', "/");
         let mut file = format!("{artifact}-{version}");
         if let Some(classifier) = classifier {
             file.push('-');
@@ -745,6 +759,32 @@ mod tests {
             PathBuf::from(
                 "org/lwjgl/lwjgl/lwjgl/2.9.4-nightly-20150209/lwjgl-2.9.4-nightly-20150209-natives-linux.jar"
             )
+        );
+    }
+
+    #[test]
+    fn maven_path_rejects_traversal_in_coordinate() {
+        let bad = [
+            "org..evil:artifact:1.0",
+            "../evil:artifact:1.0",
+            "org.example:..:1.0",
+            "org.example:artifact:../1.0",
+            "org.example:artifact:1.0:../classifier",
+            ".example:artifact:1.0",
+        ];
+        for name in bad {
+            let library: Library =
+                serde_json::from_str(&format!(r#"{{"name": "{name}"}}"#)).unwrap();
+            assert!(
+                library.maven_path(None).is_none(),
+                "{name} should be rejected"
+            );
+        }
+        // 正常的 group 仍然把 `.` 换成 `/`。
+        let library: Library = serde_json::from_str(r#"{"name": "com.example:lib:1.0"}"#).unwrap();
+        assert_eq!(
+            library.maven_path(None).unwrap(),
+            PathBuf::from("com/example/lib/1.0/lib-1.0.jar")
         );
     }
 }

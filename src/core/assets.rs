@@ -12,6 +12,7 @@ use tracing::{info, warn};
 
 use crate::core::config::Paths;
 use crate::core::download::{DownloadItem, Downloader};
+use crate::core::paths::{safe_file_name, safe_join};
 use crate::core::progress::Stage;
 use crate::core::version::VersionJson;
 
@@ -74,11 +75,14 @@ pub async fn load_index(
         bail!("asset index {} has no url", index.id);
     }
 
-    let path = index_path(paths, &index.id);
+    // `assetIndex.id` 会拼成 `assets/indexes/<id>.json`，只允许单段文件名。
+    let index_id =
+        safe_file_name(&index.id).with_context(|| format!("asset index id 非法：{}", index.id))?;
+    let path = index_path(paths, &index_id);
     if let Ok(bytes) = tokio::fs::read(&path).await
         && let Ok(parsed) = serde_json::from_slice::<AssetIndexFile>(&bytes)
     {
-        return Ok(Some((index.id.clone(), parsed)));
+        return Ok(Some((index_id.clone(), parsed)));
     }
 
     downloader
@@ -93,8 +97,8 @@ pub async fn load_index(
         .await
         .with_context(|| format!("failed to read asset index: {}", path.display()))?;
     let parsed: AssetIndexFile = serde_json::from_slice(&bytes)
-        .with_context(|| format!("failed to parse asset index: {}", index.id))?;
-    Ok(Some((index.id.clone(), parsed)))
+        .with_context(|| format!("failed to parse asset index: {}", index_id))?;
+    Ok(Some((index_id, parsed)))
 }
 
 /// 下载资源对象，并按需要摆好 virtual / resources 目录。
@@ -109,6 +113,14 @@ pub async fn ensure_assets(
     if index.objects.is_empty() {
         info!(assets = %id, "asset index is empty, skipping");
         return Ok(0);
+    }
+
+    // hash 也是远程数据：object_path 会拿前两位当目录、整个 hash 当文件名，
+    // 非十六进制（带 `/`、`..`）的 hash 能拼出越界路径，直接拒绝整份索引。
+    for (name, object) in &index.objects {
+        if !is_hex_hash(&object.hash) {
+            bail!("资源索引里的 sha1 非法：{name} -> {}", object.hash);
+        }
     }
 
     let mut items = Vec::with_capacity(index.objects.len());
@@ -142,7 +154,9 @@ pub async fn ensure_assets(
             .with_context(|| format!("failed to create virtual assets dir: {}", dir.display()))?;
         for (name, object) in &index.objects {
             let target = object_path(paths, &object.hash);
-            let link = dir.join(name);
+            // 键名允许 `minecraft/sounds/...`，但不能绝对路径或含 `..`。
+            let link =
+                safe_join(&dir, name).with_context(|| format!("资源索引对象路径非法：{name}"))?;
             if let Some(parent) = link.parent() {
                 std::fs::create_dir_all(parent).with_context(|| {
                     format!(
@@ -161,7 +175,8 @@ pub async fn ensure_assets(
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("failed to create resources dir: {}", dir.display()))?;
         for (name, object) in &index.objects {
-            let link = dir.join(name);
+            let link =
+                safe_join(&dir, name).with_context(|| format!("资源索引对象路径非法：{name}"))?;
             if let Some(parent) = link.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -171,6 +186,11 @@ pub async fn ensure_assets(
     }
 
     Ok(index.objects.len())
+}
+
+/// sha1 只允许十六进制（Mojang 给的是小写 40 位，这里不强制长度）。
+fn is_hex_hash(hash: &str) -> bool {
+    !hash.is_empty() && hash.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// 把对象文件链接到目标位置（Windows 上退化成复制）。
