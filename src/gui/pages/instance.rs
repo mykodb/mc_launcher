@@ -585,9 +585,16 @@ fn ellipsize(ui: &egui::Ui, text: &str, font: egui::FontId, max: f32) -> String 
     "…".to_owned()
 }
 
-/// 已安装页：工具栏（搜索 / 筛选 / 计数 / 刷新）+ 批量条 + 行列表。
+/// 列表行高、行距（行与行之间只留 `SPACE_1`）；虚拟化按行距跳行，和逐行绘制的位置一致。
+const MODS_ROW_HEIGHT: f32 = 52.0;
+const MODS_ROW_STRIDE: f32 = MODS_ROW_HEIGHT + theme::SPACE_1;
+
+/// 这一帧真正画出来的一行：(完整可见列表里的下标, key, 行矩形)。
+/// 虚拟化帧只画可视区那几行，所以下标要单独记，不能拿它在 `Vec` 里的位置当行号。
+type ModsRowRect = (usize, String, egui::Rect);
+
 /// Shift 拖拽预览：起点到 end 这一段按模式设置，段外恢复按下前的快照。
-fn apply_mods_paint(app: &mut GuiApp, row_rects: &[(String, egui::Rect)], end: usize) {
+fn apply_mods_paint(app: &mut GuiApp, row_rects: &[ModsRowRect], end: usize) {
     let Some(paint) = app.mods_paint.as_ref() else {
         return;
     };
@@ -598,7 +605,11 @@ fn apply_mods_paint(app: &mut GuiApp, row_rects: &[(String, egui::Rect)], end: u
         (end, start)
     };
     let mut selected = baseline;
-    for (key, _) in &row_rects[from..=to.min(row_rects.len() - 1)] {
+    // 普通帧的 row_rects 只含可视区那几行，所以按每行自己的下标筛，不能用切片位置当行号。
+    for (index, key, _) in row_rects {
+        if *index < from || *index > to {
+            continue;
+        }
         if select {
             selected.insert(key.clone());
         } else {
@@ -608,6 +619,7 @@ fn apply_mods_paint(app: &mut GuiApp, row_rects: &[(String, egui::Rect)], end: u
     app.mods_selected = selected;
 }
 
+/// 已安装页：工具栏（搜索 / 筛选 / 计数 / 刷新）+ 批量条 + 行列表。
 fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
     let palette = app.palette;
 
@@ -871,7 +883,7 @@ fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
     let mut clicks: Vec<(usize, bool)> = Vec::new(); // (可见下标, shift)
     let mut toggles: Vec<(String, bool)> = Vec::new();
     let list_viewport = ui.available_rect_before_wrap();
-    let mut row_rects: Vec<(String, egui::Rect)> = Vec::new();
+    let mut row_rects: Vec<ModsRowRect> = Vec::new();
     let mut toggle_rects: Vec<egui::Rect> = Vec::new();
     // Shift 按住拖选时，指针靠近列表底部就自动往下滚，越近越快。
     // 正数是往下滚，负数是往上滚。
@@ -893,7 +905,7 @@ fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
             auto_scroll = -speed(t);
         }
     }
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    egui::ScrollArea::vertical().show_viewport(ui, |ui, viewport| {
         if auto_scroll != 0.0 {
             // 正 Y 是内容下移（往上滚），往下滚列表要传负值；拖选时不加平滑动画。
             ui.scroll_with_delta_animation(
@@ -903,13 +915,35 @@ fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
         // 行是自绘的卡片，行与行之间不留布局间距，列表是连续的一整块。
         ui.spacing_mut().item_spacing.y = 0.0;
-        const ROW_HEIGHT: f32 = 52.0;
+        let total = visible.len();
+        // 普通帧只画视口内的行；Shift 拖选期间退回全量绘制，
+        // 保证 row_rects 覆盖整段范围、范围计算不会漏行。
+        let (first, last) = if app.mods_paint.is_some() {
+            (0, total)
+        } else {
+            // 范围算法和 `ScrollArea::show_rows` 一致：按行距换算首尾行，多画一行兜住视口边缘；
+            // 内容比视口矮（或回弹越界）时收回到列表末尾，保证整屏都有行可画。
+            let mut first = (viewport.min.y / MODS_ROW_STRIDE).floor().max(0.0) as usize;
+            let mut last = ((viewport.max.y / MODS_ROW_STRIDE).ceil() as usize) + 1;
+            if last > total {
+                let drawn = last.saturating_sub(first);
+                last = total;
+                first = total.saturating_sub(drawn);
+            }
+            (first, last)
+        };
+        // 内容总高按全部行撑开，滚动条才反映整个列表；再把视口上方的高度垫掉。
+        ui.set_height(MODS_ROW_STRIDE * total as f32);
+        ui.add_space(first as f32 * MODS_ROW_STRIDE);
+        // 让每行的自动 id 和全量绘制时一致，点击/悬停状态不随滚动抖动。
+        ui.skip_ahead_auto_ids(first);
         let width = ui.available_width();
-        for (index, row) in visible.iter().enumerate() {
+        // 只遍历视口对应的那一段行（虚拟化），`index` 是完整可见列表里的下标。
+        for (index, row) in visible.iter().enumerate().take(last).skip(first) {
             let selected = app.mods_selected.contains(&row.key);
             let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), egui::Sense::click());
-            row_rects.push((row.key.clone(), rect));
+                ui.allocate_exact_size(egui::vec2(width, MODS_ROW_HEIGHT), egui::Sense::click());
+            row_rects.push((index, row.key.clone(), rect));
             let hovered = response.hovered();
             if ui.is_rect_visible(rect) {
                 let fill = if selected {
@@ -1150,17 +1184,19 @@ fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
             let on_toggle = toggle_rects.iter().any(|rect| rect.contains(pos));
             if list_viewport.contains(pos)
                 && !on_toggle
-                && let Some(start) = row_rects.iter().position(|(_, rect)| rect.contains(pos))
+                && let Some((hit, key)) = row_rects
+                    .iter()
+                    .find(|(_, _, rect)| rect.contains(pos))
+                    .map(|(index, key, _)| (*index, key.clone()))
             {
-                let key = row_rects[start].0.clone();
                 let select = !app.mods_selected.contains(&key);
                 app.mods_paint = Some(ModsPaint {
-                    start,
+                    start: hit,
                     select,
                     baseline: app.mods_selected.clone(),
                 });
                 // 响应从按下这一下开始：点击即时切换，拖出去再按同一模式扩展范围。
-                apply_mods_paint(app, &row_rects, start);
+                apply_mods_paint(app, &row_rects, hit);
             }
         }
         if app.mods_paint.is_some() {
@@ -1168,10 +1204,11 @@ fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
                 app.mods_paint = None;
             } else if let Some(pos) = pointer.interact_pos() {
                 // 指针落在行间空隙时按最近的一行算，保证范围连续、不会跳到最后。
+                // row_rects 在虚拟化帧里只含可视行，终点要取行自己的完整列表下标。
                 let end = row_rects
                     .iter()
-                    .position(|(_, rect)| pos.y <= rect.bottom())
-                    .unwrap_or_else(|| row_rects.len().saturating_sub(1));
+                    .find(|(_, _, rect)| pos.y <= rect.bottom())
+                    .map_or(visible.len().saturating_sub(1), |(index, _, _)| *index);
                 apply_mods_paint(app, &row_rects, end);
             }
         }
