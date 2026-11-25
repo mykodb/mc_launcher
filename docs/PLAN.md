@@ -5,37 +5,37 @@
 
 ## 一、功能矩阵
 
-| # | 模块 | 范围 | 外部依赖 | 备注 |
-| --- | --- | --- | --- | --- |
-| 1 | 版本管理 | 原版全部 921 个版本（103 release / 757 snapshot / 35 old_alpha / 26 old_beta），自动缓存清单 | piston-meta | 老版本走 legacy 启动路径 |
-| 2 | 实例系统 | 多实例、独立 gameDir、版本/加载器/Java/内存/参数独立配置、复制、删除、导入导出 .zip | 无 | 实例目录即存档隔离 |
-| 3 | 加载器 | Fabric、Quilt、NeoForge、Forge（含 legacy 1.6-1.12）、OptiFine（外部 jar 注入） | fabric/quilt meta、neoforge/forge maven、optifine.net | NeoForge maven 被 DNS 污染，需镜像 |
-| 4 | 整合包 | CurseForge .zip、Modrinth .mrpack 导入；解析 manifest，批量下载模组/资源，处理 overrides | CF 需 API key、Modrinth 公开 | mrpack 是 zip+json，标准格式 |
-| 5 | 模组管理 | 搜索、安装、更新、依赖解析、启用/禁用、删除；Modrinth 优先，CurseForge 需 key | Modrinth / CF API | 版本匹配按 game_version + loader |
-| 6 | 账号 | 微软正版（device code + PKCE，XBL→XSTS→MC services）、离线账号、多账号、token 刷新、头像 | 需 Azure 应用 client_id | 自用可注册一个免费 Azure app |
-| 7 | 下载 | 并发 8、sha1/size 校验、断点续传、失败重试、多源（官方 / BMCLAPI / 自定义）、速度与剩余时间 | BMCLAPI 镜像 | 485MB 资源必须能显示进度 |
-| 8 | Java | 探测系统 JDK、自动下载 Mojang runtime（java-runtime-alpha/beta/gamma/delta/epsilon）、按 majorVersion 匹配、手动指定 | Mojang runtime manifest | 26.x 要 Java 25，legacy 要 8 |
-| 9 | 启动 | JVM/游戏参数、内存、分辨率、全屏、直连服务器、进程监控、退出码、崩溃日志高亮 | 无 | 核心逻辑必须先跑通 |
-| 10 | 服务器 | 服务器列表、ping 状态（SLP 协议）、一键启动加入 | 无 | SLP 协议简单，可借 `rust/mc` 的协议思路 |
-| 11 | 界面 | 主页（实例卡片）/ 版本下载 / 实例设置 / 模组 / 账号 / 设置 / 日志 六个页面 | egui | 中文界面 |
-| 12 | 维护 | 启动器自更新（可选）、日志归档、配置迁移 | GitHub Releases | 最后做 |
+| #  | 模块     | 范围                                                                                                                 | 外部依赖                                              | 备注                                    |
+|----|----------|----------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------|-----------------------------------------|
+| 1  | 版本管理 | 原版全部 921 个版本（103 release / 757 snapshot / 35 old_alpha / 26 old_beta），自动缓存清单                         | piston-meta                                           | 老版本走 legacy 启动路径                |
+| 2  | 实例系统 | 多实例、独立 gameDir、版本/加载器/Java/内存/参数独立配置、复制、删除、导入导出 .zip                                  | 无                                                    | 实例目录即存档隔离                      |
+| 3  | 加载器   | Fabric、Quilt、NeoForge、Forge（含 legacy 1.6-1.12）、OptiFine（外部 jar 注入）                                      | fabric/quilt meta、neoforge/forge maven、optifine.net | NeoForge maven 被 DNS 污染，需镜像      |
+| 4  | 整合包   | CurseForge .zip、Modrinth .mrpack 导入；解析 manifest，批量下载模组/资源，处理 overrides                             | CF 需 API key、Modrinth 公开                          | mrpack 是 zip+json，标准格式            |
+| 5  | 模组管理 | 搜索、安装、更新、依赖解析、启用/禁用、删除；Modrinth 优先，CurseForge 需 key                                        | Modrinth / CF API                                     | 版本匹配按 game_version + loader        |
+| 6  | 账号     | 微软正版（device code + PKCE，XBL→XSTS→MC services）、离线账号、多账号、token 刷新、头像                             | 需 Azure 应用 client_id                               | 自用可注册一个免费 Azure app            |
+| 7  | 下载     | 并发 8、sha1/size 校验、断点续传、失败重试、多源（官方 / BMCLAPI / 自定义）、速度与剩余时间                          | BMCLAPI 镜像                                          | 485MB 资源必须能显示进度                |
+| 8  | Java     | 探测系统 JDK、自动下载 Mojang runtime（java-runtime-alpha/beta/gamma/delta/epsilon）、按 majorVersion 匹配、手动指定 | Mojang runtime manifest                               | 26.x 要 Java 25，legacy 要 8            |
+| 9  | 启动     | JVM/游戏参数、内存、分辨率、全屏、直连服务器、进程监控、退出码、崩溃日志高亮                                         | 无                                                    | 核心逻辑必须先跑通                      |
+| 10 | 服务器   | 服务器列表、ping 状态（SLP 协议）、一键启动加入                                                                      | 无                                                    | SLP 协议简单，可借 `rust/mc` 的协议思路 |
+| 11 | 界面     | 主页（实例卡片）/ 版本下载 / 实例设置 / 模组 / 账号 / 设置 / 日志 六个页面                                           | egui                                                  | 中文界面                                |
+| 12 | 维护     | 启动器自更新（可选）、日志归档、配置迁移                                                                             | GitHub Releases                                       | 最后做                                  |
 
 明确不做：皮肤站/披风上传、内置基岩版、联机大厅、直播/录像。
 
 ## 二、技术选型
 
-| 事项 | 选择 | 理由 |
-| --- | --- | --- |
-| 语言 | Rust 2024（rustc 1.98.1） | 本机已装 |
-| 异步 | tokio（多线程 runtime） | 并发下载/登录/进程 IO |
-| HTTP | reqwest + rustls，带连接池与重试中间件（自写小封装） | 免 OpenSSL；可注入镜像 base url |
-| JSON | serde / serde_json | 清单全是嵌套结构 |
-| 压缩 | zip（整合包、runtime）、flate2（部分资源） | mrpack/zip 标准 |
-| 校验 | sha1、sha2、md5（离线 UUID） | Mojang 资源全给 sha1 |
-| GUI | eframe/egui + egui_extras | 即时模式，无 web 胶水 |
-| 日志 | tracing + tracing-subscriber（滚动文件 + 内存缓冲给 UI） | 启动与下载问题要能回溯 |
-| 存储 | toml（配置）+ 纯文件（实例/账号，0600 权限） | 不上数据库，自用够 |
-| 并发控制 | tokio Semaphore + 简单任务表 | 进度聚合到 UI |
+| 事项     | 选择                                                     | 理由                            |
+|----------|----------------------------------------------------------|---------------------------------|
+| 语言     | Rust 2024（rustc 1.98.1）                                | 本机已装                        |
+| 异步     | tokio（多线程 runtime）                                  | 并发下载/登录/进程 IO           |
+| HTTP     | reqwest + rustls，带连接池与重试中间件（自写小封装）     | 免 OpenSSL；可注入镜像 base url |
+| JSON     | serde / serde_json                                       | 清单全是嵌套结构                |
+| 压缩     | zip（整合包、runtime）、flate2（部分资源）               | mrpack/zip 标准                 |
+| 校验     | sha1、sha2、md5（离线 UUID）                             | Mojang 资源全给 sha1            |
+| GUI      | eframe/egui + egui_extras                                | 即时模式，无 web 胶水           |
+| 日志     | tracing + tracing-subscriber（滚动文件 + 内存缓冲给 UI） | 启动与下载问题要能回溯          |
+| 存储     | toml（配置）+ 纯文件（实例/账号，0600 权限）             | 不上数据库，自用够              |
+| 并发控制 | tokio Semaphore + 简单任务表                             | 进度聚合到 UI                   |
 
 存储布局（下表以 Linux 为例，三平台差异见「三、跨平台约定」）：
 
@@ -105,19 +105,19 @@ crates/
 
 ## 六、网络与镜像（本机实测，重要）
 
-| 端点 | 实测 | 结论 |
-| --- | --- | --- |
-| piston-meta.mojang.com | 200 | 可用，主源 |
-| launchermeta.mojang.com（runtime 清单） | 200 | 可用 |
-| libraries.minecraft.net / resources | 200 | 可用 |
-| meta.fabricmc.net / meta.quiltmc.org | 200 | 可用 |
-| maven.neoforged.net | **000（DNS 被污染，解析到 31.13.95.38；无 IPv6 路由）** | **必须走镜像** |
-| files.minecraftforge.net | 200 | 可用 |
-| bmclapi2.bangbang93.com | 200（manifest 278KB、maven 镜像、fabric-meta、optifine 列表、version json 均 OK） | 镜像源主力 |
-| api.modrinth.com | 200 | 可用（限速约 300 req/min） |
-| api.curseforge.com | 403 | 需要 API key |
-| meta.liteloader.com | 000（项目已死） | 不做 LiteLoader |
-| optifine.net/adloadx | 200 | 无 API，需按下载页参数取 jar |
+| 端点                                    | 实测                                                                              | 结论                         |
+|-----------------------------------------|-----------------------------------------------------------------------------------|------------------------------|
+| piston-meta.mojang.com                  | 200                                                                               | 可用，主源                   |
+| launchermeta.mojang.com（runtime 清单） | 200                                                                               | 可用                         |
+| libraries.minecraft.net / resources     | 200                                                                               | 可用                         |
+| meta.fabricmc.net / meta.quiltmc.org    | 200                                                                               | 可用                         |
+| maven.neoforged.net                     | **000（DNS 被污染，解析到 31.13.95.38；无 IPv6 路由）**                           | **必须走镜像**               |
+| files.minecraftforge.net                | 200                                                                               | 可用                         |
+| bmclapi2.bangbang93.com                 | 200（manifest 278KB、maven 镜像、fabric-meta、optifine 列表、version json 均 OK） | 镜像源主力                   |
+| api.modrinth.com                        | 200                                                                               | 可用（限速约 300 req/min）   |
+| api.curseforge.com                      | 403                                                                               | 需要 API key                 |
+| meta.liteloader.com                     | 000（项目已死）                                                                   | 不做 LiteLoader              |
+| optifine.net/adloadx                    | 200                                                                               | 无 API，需按下载页参数取 jar |
 
 **镜像层设计**：`download::Source` trait，实现 `Official` / `Bmclapi` / `Custom{base}` 三种；URL 映射表集中在一处
 （version/asset/library/runtime/fabric-meta/neoforge-maven）。默认策略：可用性探测后自动选，失败自动切备用源。
