@@ -492,8 +492,7 @@ async fn worker(
                 let paths = paths.clone();
                 tokio::spawn(async move {
                     let verb = if enabled { "启用" } else { "禁用" };
-                    let _guard = match lock::acquire(&paths, &format!("mods {instance}")).await
-                    {
+                    let _guard = match lock::acquire(&paths, &format!("mods {instance}")).await {
                         Ok(guard) => guard,
                         Err(err) => {
                             emitter.send(Event::ModsChanged {
@@ -522,8 +521,7 @@ async fn worker(
                 let emitter = emitter.clone();
                 let paths = paths.clone();
                 tokio::spawn(async move {
-                    let _guard = match lock::acquire(&paths, &format!("mods {instance}")).await
-                    {
+                    let _guard = match lock::acquire(&paths, &format!("mods {instance}")).await {
                         Ok(guard) => guard,
                         Err(err) => {
                             emitter.send(Event::ModsChanged {
@@ -552,8 +550,7 @@ async fn worker(
                 let emitter = emitter.clone();
                 let paths = paths.clone();
                 tokio::spawn(async move {
-                    let _guard = match lock::acquire(&paths, &format!("mods {instance}")).await
-                    {
+                    let _guard = match lock::acquire(&paths, &format!("mods {instance}")).await {
                         Ok(guard) => guard,
                         Err(err) => {
                             emitter.send(Event::ModsChanged {
@@ -612,12 +609,14 @@ async fn worker(
                     )
                     .await;
                     match outcome {
-                        Ok(Ok(versions)) => emitter.send(Event::MarketProjectVersions { request, versions }),
-                        Ok(Err(err)) => emitter.send(Event::MarketInstallFailed {
+                        Ok(Ok(versions)) => {
+                            emitter.send(Event::MarketProjectVersions { request, versions })
+                        }
+                        Ok(Err(err)) => emitter.send(Event::MarketVersionsFailed {
                             request,
                             message: format!("{err:#}"),
                         }),
-                        Err(_) => emitter.send(Event::MarketInstallFailed {
+                        Err(_) => emitter.send(Event::MarketVersionsFailed {
                             request,
                             message: "获取版本列表超时，点重试再试一次。".to_owned(),
                         }),
@@ -639,11 +638,7 @@ async fn worker(
                     )
                     .await;
                     let link = outcome.ok().and_then(|result| result.ok()).flatten();
-                    emitter.send(Event::MarketCrossLink {
-                        request,
-                        key,
-                        link,
-                    });
+                    emitter.send(Event::MarketCrossLink { request, key, link });
                 });
             }
             Command::MarketProjectUrl {
@@ -684,8 +679,7 @@ async fn worker(
                             let mut relations =
                                 crate::core::relations::Relations::load(&instance_dir);
                             relations.record(crate::core::relations::RelationEntry {
-                                platform: crate::core::relations::platform_key(platform)
-                                    .to_owned(),
+                                platform: crate::core::relations::platform_key(platform).to_owned(),
                                 project_id,
                                 version_id: version.id.clone(),
                                 version_name: version.name.clone(),
@@ -727,7 +721,8 @@ async fn worker(
                         }),
                         Err(_) => emitter.send(Event::MarketFailed {
                             request,
-                            message: "请求超时，镜像可能暂时不可用，点「重试」再试一次。".to_owned(),
+                            message: "请求超时，镜像可能暂时不可用，点「重试」再试一次。"
+                                .to_owned(),
                         }),
                     }
                 });

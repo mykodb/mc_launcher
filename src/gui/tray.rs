@@ -21,6 +21,8 @@ pub struct Tray {
 impl Tray {
     fn fire(&self, signal: TraySignal) {
         let _ = self.signals.send(signal);
+        // 空闲时界面不会自己出帧，必须踢一下才会去读信号。
+        crate::gui::request_repaint();
     }
 }
 

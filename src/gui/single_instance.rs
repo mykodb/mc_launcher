@@ -128,8 +128,12 @@ pub fn serve(listener: UnixListener, tx: Sender<()>) {
                 let mut reader = BufReader::new(&stream);
                 let mut line = String::new();
                 let _ = reader.read_line(&mut line);
-                if line.contains("\"show\"") && tx.send(()).is_err() {
-                    break;
+                if line.contains("\"show\"") {
+                    if tx.send(()).is_err() {
+                        break;
+                    }
+                    // 上一条命令是第二个进程发来的，界面要立刻从托盘里出来。
+                    crate::gui::request_repaint();
                 }
             }
         })

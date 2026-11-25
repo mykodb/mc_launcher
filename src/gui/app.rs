@@ -266,8 +266,7 @@ pub struct GuiApp {
     /// 正在查详情页地址的项目键。
     pub market_url_pending: std::collections::HashSet<String>,
     pub market_url_request: u64,
-    pub market_installed:
-        std::collections::BTreeMap<String, crate::core::relations::RelationEntry>,
+    pub market_installed: std::collections::BTreeMap<String, crate::core::relations::RelationEntry>,
     /// 安装弹层的请求编号。
     pub market_install_request: u64,
     /// 最近一次健康检查的结果（缺依赖 / 重复 id / 冲突），行内和横幅用。
@@ -665,8 +664,13 @@ impl GuiApp {
             self.mods_selected.remove(name);
         }
         if let Some(scan) = self.scan.as_ref() {
-            let names: HashSet<&str> = scan.entries.iter().map(|entry| entry.name.as_str()).collect();
-            self.mods_selected.retain(|key| names.contains(key.as_str()));
+            let names: HashSet<&str> = scan
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect();
+            self.mods_selected
+                .retain(|key| names.contains(key.as_str()));
         }
         self.mods_anchor = None;
         self.mods_paint = None;
@@ -1162,10 +1166,8 @@ impl GuiApp {
         }
         let dir = self.paths.cache_dir();
         if let Some(icon) = crate::core::identify::load_icon(&dir, key) {
-            let color = egui::ColorImage::from_rgba_unmultiplied(
-                [icon.width, icon.height],
-                &icon.rgba,
-            );
+            let color =
+                egui::ColorImage::from_rgba_unmultiplied([icon.width, icon.height], &icon.rgba);
             let texture = self.ctx.load_texture(
                 format!("market-icon-{key}"),
                 color,
@@ -1771,7 +1773,12 @@ impl GuiApp {
                     }
                 }
                 Event::Notice(text) => self.notify(text),
-                Event::ModsChanged { verb, done, failed, keys } => {
+                Event::ModsChanged {
+                    verb,
+                    done,
+                    failed,
+                    keys,
+                } => {
                     if failed.is_empty() {
                         if done > 0 {
                             self.notify(format!("已{verb} {done} 个模组"));
@@ -1845,14 +1852,11 @@ impl GuiApp {
                         continue;
                     };
                     let instance_dir = instance.dir(&self.paths);
-                    let mut relations =
-                        crate::core::relations::Relations::load(&instance_dir);
+                    let mut relations = crate::core::relations::Relations::load(&instance_dir);
                     if let Some(entry) = relations
                         .files
                         .values_mut()
-                        .find(|entry| {
-                            format!("{}:{}", entry.platform, entry.project_id) == key
-                        })
+                        .find(|entry| format!("{}:{}", entry.platform, entry.project_id) == key)
                     {
                         entry.cross = link.clone();
                         entry.cross_checked = true;
@@ -1872,14 +1876,11 @@ impl GuiApp {
                         continue;
                     };
                     let instance_dir = instance.dir(&self.paths);
-                    let mut relations =
-                        crate::core::relations::Relations::load(&instance_dir);
+                    let mut relations = crate::core::relations::Relations::load(&instance_dir);
                     if let Some(entry) = relations
                         .files
                         .values_mut()
-                        .find(|entry| {
-                            format!("{}:{}", entry.platform, entry.project_id) == key
-                        })
+                        .find(|entry| format!("{}:{}", entry.platform, entry.project_id) == key)
                     {
                         entry.url = url.clone();
                     }
@@ -1889,25 +1890,33 @@ impl GuiApp {
                     }
                 }
                 Event::MarketInstallDone { request, file_name } => {
-                    if self.market_install.as_ref().map(|install| install.request) != Some(request)
+                    // 下载在后台进行，弹层可以被提前关掉；结果仍要落地提示和刷新。
+                    if self.market_install.as_ref().map(|install| install.request) == Some(request)
                     {
-                        continue;
+                        self.market_install = None;
                     }
-                    self.market_install = None;
                     self.reload_relations();
                     self.notify(format!("已安装 {file_name}"));
                     self.rescan_mods();
                 }
                 Event::MarketInstallFailed { request, message } => {
-                    let Some(install) = &mut self.market_install else {
-                        continue;
-                    };
-                    if install.request != request {
-                        continue;
+                    if let Some(install) = &mut self.market_install
+                        && install.request == request
+                    {
+                        install.loading = false;
+                        install.installing = false;
+                        install.error = Some(message);
+                    } else {
+                        self.notify(format!("安装失败：{message}"));
                     }
-                    install.loading = false;
-                    install.installing = false;
-                    install.error = Some(message);
+                }
+                Event::MarketVersionsFailed { request, message } => {
+                    if let Some(install) = &mut self.market_install
+                        && install.request == request
+                    {
+                        install.loading = false;
+                        install.error = Some(message);
+                    }
                 }
                 Event::MarketIcon { key } => {
                     self.market_icons_pending.remove(&key);
@@ -2568,7 +2577,8 @@ impl GuiApp {
                                 }
                             }
                         });
-                    if let Some(version) = state.selected.and_then(|index| state.versions.get(index))
+                    if let Some(version) =
+                        state.selected.and_then(|index| state.versions.get(index))
                     {
                         ui.add_space(theme::SPACE_2);
                         let size = version

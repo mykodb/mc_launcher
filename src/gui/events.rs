@@ -158,14 +158,9 @@ pub enum Command {
         loader: Option<LoaderKind>,
     },
     /// 拉市场可选的游戏版本列表。
-    MarketVersions {
-        request: u64,
-    },
+    MarketVersions { request: u64 },
     /// 下载一张市场图标进缓存。
-    MarketIcon {
-        key: String,
-        url: String,
-    },
+    MarketIcon { key: String, url: String },
     /// 拉某个项目在实例版本/加载器下可安装的版本列表。
     MarketProjectVersions {
         request: u64,
@@ -291,6 +286,8 @@ pub enum Event {
         request: u64,
         versions: Vec<crate::core::market::MarketVersion>,
     },
+    /// 拉某个项目的版本列表失败（弹层不能一直卡在「加载中」）。
+    MarketVersionsFailed { request: u64, message: String },
     /// 安装完成，带回落地的文件名。
     MarketInstallDone { request: u64, file_name: String },
     /// 安装失败。

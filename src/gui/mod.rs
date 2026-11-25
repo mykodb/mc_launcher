@@ -26,6 +26,26 @@ use crate::{Config, Paths};
 use single_instance::Start;
 use theme::ThemePreference;
 
+/// 界面线程的 `egui::Context`，给托盘线程、单实例监听线程用。
+///
+/// 这两个线程都在 `eframe` 起来之前创建，只能先存一个全局引用；
+/// 拿到窗口之后由 `set_gui_context` 填上。它们发完信号必须立刻
+/// `request_repaint()`，否则界面空闲时没有任何帧会去 `try_recv`，
+/// 收进托盘后就叫不出来。
+static GUI_CONTEXT: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+
+/// 记录界面上下文（窗口创建后调用一次）。
+pub fn set_gui_context(ctx: &egui::Context) {
+    let _ = GUI_CONTEXT.set(ctx.clone());
+}
+
+/// 后台线程唤醒界面重绘；界面还没起来时什么也不做。
+pub fn request_repaint() {
+    if let Some(ctx) = GUI_CONTEXT.get() {
+        ctx.request_repaint();
+    }
+}
+
 /// 拉起界面。返回时窗口已关闭。
 pub fn run(paths: Paths) -> Result<()> {
     let _log = logging::init(0, Some(&paths))?;
@@ -59,6 +79,7 @@ pub fn run(paths: Paths) -> Result<()> {
         "mc-launcher-gui",
         options,
         Box::new(move |cc| {
+            set_gui_context(&cc.egui_ctx);
             let mut app = GuiApp::new(cc, paths, config, preference, socket, lock, wake_rx);
             // 开发时用：直接打开某个实例的详情（`MC_GUI_OPEN_INSTANCE=1.12.2`，可加 `@settings` 落到设置页）。
             match std::env::var("MC_GUI_OPEN_PAGE").as_deref() {
