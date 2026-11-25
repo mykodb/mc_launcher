@@ -112,7 +112,12 @@ pub async fn parse(
     client: &reqwest::Client,
     cache_dir: Option<&Path>,
 ) -> Result<Pack> {
-    let manifest: Manifest = read_manifest(path)?;
+    // manifest.json 是同步读 zip，放阻塞线程池。
+    let path_for_manifest = path.to_path_buf();
+    let manifest: Manifest = crate::core::run_blocking("读取 CurseForge manifest", move || {
+        read_manifest(&path_for_manifest)
+    })
+    .await??;
     if manifest.manifest_type != "minecraftModpack" {
         bail!(
             "不是 CurseForge 整合包：manifestType = {}",
@@ -266,7 +271,25 @@ async fn resolve(
     if ids.is_empty() {
         return Ok(BTreeMap::new());
     }
-    if let Some(cache) = cache_dir.and_then(|dir| load_cache(dir, ids)) {
+    let cached = match cache_dir {
+        Some(dir) => {
+            let dir = dir.to_path_buf();
+            let ids_for_cache = ids.to_vec();
+            match crate::core::run_blocking("读 CurseForge 文件缓存", move || {
+                load_cache(&dir, &ids_for_cache)
+            })
+            .await
+            {
+                Ok(cached) => cached,
+                Err(err) => {
+                    warn!(error = %err, "failed to read curseforge cache");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    if let Some(cache) = cached {
         info!(files = cache.len(), "curseforge file list from cache");
         return Ok(cache);
     }
@@ -301,7 +324,16 @@ async fn resolve(
         }
     }
     if let Some(dir) = cache_dir {
-        save_cache(dir, ids, &resolved);
+        let dir = dir.to_path_buf();
+        let ids_for_cache = ids.to_vec();
+        let files_for_cache = resolved.clone();
+        if let Err(err) = crate::core::run_blocking("写 CurseForge 文件缓存", move || {
+            save_cache(&dir, &ids_for_cache, &files_for_cache)
+        })
+        .await
+        {
+            warn!(error = %err, "failed to write curseforge cache");
+        }
     }
     Ok(resolved)
 }

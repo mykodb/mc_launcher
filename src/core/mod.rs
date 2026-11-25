@@ -30,3 +30,20 @@ pub mod progress;
 pub mod relations;
 pub mod runtime;
 pub mod version;
+
+use anyhow::Result;
+
+/// 把一段同步重活放到 tokio 的阻塞线程池里跑，别占着 async worker。
+///
+/// 读大文件、算哈希/指纹、解压 zip、遍历几万个文件这类操作在 worker 线程上
+/// 同步执行会卡住同一 runtime 上的其它任务，统一从这里进 `spawn_blocking`。
+/// `label` 用来在任务 panic / 被取消时给出能定位的中文错误。
+pub(crate) async fn run_blocking<T, F>(label: &str, work: F) -> Result<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|err| anyhow::anyhow!("{label}的后台线程异常退出：{err}"))
+}

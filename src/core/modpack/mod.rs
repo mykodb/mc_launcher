@@ -118,18 +118,31 @@ impl Pack {
 /// `.mrpack` 纯本地解析；CurseForge 的 zip 还要查一次镜像 API（有网络请求），所以是
 /// `async`。其它格式返回带格式名的"暂不支持"错误。
 pub async fn open(path: &Path, cache_dir: Option<&Path>) -> Result<Pack> {
-    if !path.exists() {
-        bail!("整合包不存在：{}", path.display());
-    }
-    if path.is_dir() {
-        bail!(
-            "{} 是目录，暂不支持直接导入文件夹；请打包成 .mrpack 或 zip",
-            path.display()
-        );
-    }
-    let kind = detect(path)?;
+    // 打开 zip 并遍历全部条目判断格式是纯同步 IO（包里几千个条目时能跑几十毫秒），
+    // 放到阻塞线程池里做，别占着 async worker。
+    let path_for_detect = path.to_path_buf();
+    let kind = crate::core::run_blocking("识别整合包格式", move || -> Result<PackKind> {
+        if !path_for_detect.exists() {
+            bail!("整合包不存在：{}", path_for_detect.display());
+        }
+        if path_for_detect.is_dir() {
+            bail!(
+                "{} 是目录，暂不支持直接导入文件夹；请打包成 .mrpack 或 zip",
+                path_for_detect.display()
+            );
+        }
+        detect(&path_for_detect)
+    })
+    .await??;
     match kind {
-        PackKind::Modrinth => mrpack::parse(path),
+        PackKind::Modrinth => {
+            // mrpack 整份索引 + 图标 + overrides 都从 zip 里同步读，同样进阻塞线程池。
+            let path_for_parse = path.to_path_buf();
+            crate::core::run_blocking("解析 Modrinth 整合包", move || {
+                mrpack::parse(&path_for_parse)
+            })
+            .await?
+        }
         PackKind::CurseForge => {
             let client = reqwest::Client::builder()
                 .user_agent(concat!("mc_launcher/", env!("CARGO_PKG_VERSION")))

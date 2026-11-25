@@ -1,7 +1,10 @@
 //! 导入整合包：建实例 → 装加载器 → 下载文件清单 → 解 overrides。
 //!
-//! 顺序刻意是「先建实例，后下载」：中途失败时实例还在，`modpack.json` 记着进度，
-//! 之后可以重试接着来，不用重新解析压缩包。
+//! 顺序刻意是「先建实例，后下载」：中途失败时实例还在，`modpack.json` 记着来源
+//! 信息，不用重新解析压缩包。
+//!
+//! 注意：**目前没有断点续传**。重试时如果同名实例已存在，`instance::create` 会直接
+//! 报「实例已存在」，需要用户先删掉半成品实例再导入（见审计 P1 #7）。
 //!
 //! 版本文件（客户端 jar / 库 / 资源）**不在这里下**——沿用现有行为，第一次启动时
 //! `launch::prepare_with` 会补。这里只管整合包自己声明的那些文件。
@@ -33,9 +36,7 @@ pub struct PackOrigin {
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// 已下载完成的文件数（重试时从这里接着来）。
-    #[serde(default)]
-    pub done: usize,
+    /// 整合包声明的文件总数（只是来源信息，不代表下载进度）。
     #[serde(default)]
     pub total: usize,
 }
@@ -53,7 +54,6 @@ impl PackOrigin {
             name: pack.name.clone(),
             version: pack.version.clone(),
             source: None,
-            done: 0,
             total: pack.files.len(),
         }
     }
@@ -108,20 +108,27 @@ pub async fn import(
         }
     };
 
-    // 1. 建实例（重名 / 非法名在这里报错）。
-    let created = instance::create(
-        paths,
-        instance_name,
-        &pack.game_version,
-        CreateOptions {
-            loader,
-            loader_version: loader_version.clone(),
-            ..CreateOptions::default()
-        },
-    )?;
+    // 1. 建实例（重名 / 非法名在这里报错）。建目录树 + 写实例配置是同步 fs。
+    let paths_for_create = paths.clone();
+    let name_for_create = instance_name.to_owned();
+    let game_version_for_create = pack.game_version.clone();
+    let create_options = CreateOptions {
+        loader,
+        loader_version: loader_version.clone(),
+        ..CreateOptions::default()
+    };
+    let created = crate::core::run_blocking("创建实例", move || {
+        instance::create(
+            &paths_for_create,
+            &name_for_create,
+            &game_version_for_create,
+            create_options,
+        )
+    })
+    .await??;
     let dir = instance::instance_dir(paths, &created.name);
-    let mut origin = PackOrigin::new(pack);
-    write_origin(&dir, &origin)?;
+    let origin = PackOrigin::new(pack);
+    write_origin_blocking(&dir, &origin).await?;
 
     // 2. 装加载器（把加载器 json 和库准备好；下载失败不影响实例存在）。
     let mut resolved_loader = loader_version.clone();
@@ -150,8 +157,6 @@ pub async fn import(
         .download_all(items)
         .await
         .context("下载整合包文件失败")?;
-    origin.done = total;
-    write_origin(&dir, &origin)?;
 
     // 4. 解 overrides。
     let mut report = ImportReport {
@@ -164,7 +169,14 @@ pub async fn import(
         ..ImportReport::default()
     };
     for set in &pack.overrides {
-        let outcome = extract_overrides(archive, &dir, set)?;
+        // 解 overrides 是整份 zip 遍历 + 逐文件写盘，放阻塞线程池。
+        let archive_for_extract = archive.to_path_buf();
+        let dir_for_extract = dir.clone();
+        let set_for_extract = set.clone();
+        let outcome = crate::core::run_blocking("解压整合包 overrides", move || {
+            extract_overrides(&archive_for_extract, &dir_for_extract, &set_for_extract)
+        })
+        .await??;
         report.overrides += outcome.extracted;
         report.kept += outcome.kept;
         report.skipped += outcome.skipped;
@@ -197,6 +209,16 @@ fn write_origin(dir: &Path, origin: &PackOrigin) -> Result<()> {
     let path = dir.join(MODPACK_FILE);
     atomic_write(&path, text.as_bytes()).with_context(|| format!("写 {} 失败", path.display()))?;
     Ok(())
+}
+
+/// 异步版 [`write_origin`]：小 JSON 文件，但仍放进阻塞线程池，保持 async 链路里没有同步 fs。
+async fn write_origin_blocking(dir: &Path, origin: &PackOrigin) -> Result<()> {
+    let dir = dir.to_path_buf();
+    let origin = origin.clone();
+    crate::core::run_blocking("写整合包来源信息", move || {
+        write_origin(&dir, &origin)
+    })
+    .await?
 }
 
 /// 读回实例的整合包来源（界面上显示包名 / 检查更新用）。

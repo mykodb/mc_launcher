@@ -508,7 +508,19 @@ fn spawn_display_lookup(
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
     let client = client.clone();
     set.spawn(async move {
-        let display = crate::core::mods::inspect(&path, false).name;
+        // 读 jar 里的 mods.toml / fabric.mod.json 是同步 zip 解析，放阻塞线程池。
+        let inspect_path = path;
+        let display = match crate::core::run_blocking("读取模组显示名", move || {
+            crate::core::mods::inspect(&inspect_path, false).name
+        })
+        .await
+        {
+            Ok(display) => display,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to read mod display name");
+                return (name, sha1, None);
+            }
+        };
         if display.trim().is_empty() {
             return (name, sha1, None);
         }
@@ -640,12 +652,73 @@ fn save_cached(dir: &Path, sha1: &str, identity: &Identity) {
         let _ = crate::core::config::atomic_write(&path, text.as_bytes());
     }
 }
+/// 异步版 [`save_cached`]：写一份身份缓存（小 JSON），放进阻塞线程池。
+async fn save_cached_blocking(dir: &Path, sha1: &str, identity: &Identity) {
+    let dir = dir.to_path_buf();
+    let sha1 = sha1.to_owned();
+    let identity = identity.clone();
+    if let Err(err) = crate::core::run_blocking("写模组身份缓存", move || {
+        save_cached(&dir, &sha1, &identity)
+    })
+    .await
+    {
+        tracing::warn!(error = %err, "failed to write identity cache");
+    }
+}
+
+/// 批量写身份缓存：一次线程往返写完一批，避免每个命中都 await 一次。
+async fn write_identity_cache(dir: &Path, entries: Vec<(String, Identity)>) {
+    let dir = dir.to_path_buf();
+    if let Err(err) = crate::core::run_blocking("写模组身份缓存", move || {
+        for (sha1, identity) in entries {
+            save_cached(&dir, &sha1, &identity);
+        }
+    })
+    .await
+    {
+        tracing::warn!(error = %err, "failed to write identity caches");
+    }
+}
+
+/// 异步版 [`save_index`]：写模组索引。
+async fn save_index_blocking(dir: &Path, index: &HashMap<String, String>) {
+    let dir = dir.to_path_buf();
+    let index = index.clone();
+    if let Err(err) =
+        crate::core::run_blocking("写模组索引缓存", move || save_index(&dir, &index)).await
+    {
+        tracing::warn!(error = %err, "failed to write mod index cache");
+    }
+}
+
+/// 异步版 [`finalize`]：写负缓存 + 索引，都是同步小 IO。
+async fn finalize_blocking(
+    dir: &Path,
+    index: &HashMap<String, String>,
+    sha1_by_name: &HashMap<String, String>,
+    result: &HashMap<String, Identity>,
+    report: &LookupReport,
+    now: u64,
+) {
+    let dir = dir.to_path_buf();
+    let index = index.clone();
+    let sha1_by_name = sha1_by_name.clone();
+    let result = result.clone();
+    let report = report.clone();
+    if let Err(err) = crate::core::run_blocking("整理模组识别缓存", move || {
+        finalize(&dir, &index, &sha1_by_name, &result, &report, now)
+    })
+    .await
+    {
+        tracing::warn!(error = %err, "failed to persist identity cache");
+    }
+}
 
 /// 本次识别里每个 sha1 的上游查询结论，交给 [`finalize`] 决定要不要写负缓存。
 ///
 /// 只统计 sha1 / fingerprint 这类**确定性反查**：按项目 id 或 jar 显示名猜的兜底
 /// 路径既不能证明上游没有，失败也不代表上游不可达，所以不参与这个判断。
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct LookupReport {
     states: HashMap<String, LookupState>,
 }
@@ -860,25 +933,31 @@ async fn fetch_projects(
         .collect()
 }
 
-/// 认一批 jar。返回「文件名 → 项目」，查不到的文件不会出现在结果里。
-pub async fn identify_many(
-    client: &reqwest::Client,
-    dir: &Path,
-    files: &[(String, PathBuf, String)],
-    mut sink: impl FnMut(&str, &Identity),
-) -> Result<HashMap<String, Identity>> {
-    let mut result = HashMap::new();
-    let mut emitted: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut hashes: Vec<(String, String, PathBuf, Option<u32>)> = Vec::new();
-    let hash_started = std::time::Instant::now();
-    let mut index = load_index(dir);
-    // 本轮扫描的统一时间戳：负缓存只在「本次确认上游没有」时按它落盘。
-    let scanned_at = unix_now();
-    let mut report = LookupReport::default();
-    let mut sha1_by_name: HashMap<String, String> = HashMap::new();
+/// 本地扫描的产出：能直接用的身份、待联网确认的哈希、以及刷新后的索引。
+struct LocalScan {
+    /// 缓存里已经有身份的（先把界面刷出来）。
+    result: HashMap<String, Identity>,
+    /// 还需要联网确认的：(名字, sha1, 路径, 已算出的指纹)。
+    hashes: Vec<(String, String, PathBuf, Option<u32>)>,
+    /// 更新后的 `文件名|大小|mtime` → sha1 索引。
+    index: HashMap<String, String>,
+    /// 文件名 → sha1（CurseForge 兜底用）。
+    sha1_by_name: HashMap<String, String>,
+}
+
+/// 纯同步的本地扫描：读索引、整文件算 sha1、查身份缓存和负缓存。
+///
+/// 交给 [`crate::core::run_blocking`] 执行；这里不做网络请求。
+fn scan_local(dir: &Path, files: &[(String, PathBuf, String)]) -> LocalScan {
+    let mut scan = LocalScan {
+        result: HashMap::new(),
+        hashes: Vec::new(),
+        index: load_index(dir),
+        sha1_by_name: HashMap::new(),
+    };
     for (name, path, _id) in files {
         let key = file_key(path);
-        let known = key.as_ref().and_then(|key| index.get(key).cloned());
+        let known = key.as_ref().and_then(|key| scan.index.get(key).cloned());
         let mut fingerprint_hint = None;
         let sha1 = match known {
             Some(sha1) => sha1,
@@ -891,9 +970,9 @@ pub async fn identify_many(
             },
         };
         if let Some(key) = key {
-            index.insert(key, sha1.clone());
+            scan.index.insert(key, sha1.clone());
         }
-        sha1_by_name.insert(name.clone(), sha1.clone());
+        scan.sha1_by_name.insert(name.clone(), sha1.clone());
         if known_missing(dir, &sha1) {
             continue;
         }
@@ -905,13 +984,43 @@ pub async fn identify_many(
                 .as_deref()
                 .is_some_and(|url| url.ends_with("/icon.png"));
             if (identity.enriched || identity.icon_url.is_some()) && !broken_icon {
-                result.insert(name.clone(), identity);
+                scan.result.insert(name.clone(), identity);
                 continue;
             }
         }
         // 指纹不在这里算：冷启动时大部分文件会被 Modrinth 认出来，没必要先全量读一遍磁盘。
-        hashes.push((name.clone(), sha1, path.clone(), fingerprint_hint));
+        scan.hashes
+            .push((name.clone(), sha1, path.clone(), fingerprint_hint));
     }
+    scan
+}
+
+/// 认一批 jar。返回「文件名 → 项目」，查不到的文件不会出现在结果里。
+pub async fn identify_many(
+    client: &reqwest::Client,
+    dir: &Path,
+    files: &[(String, PathBuf, String)],
+    mut sink: impl FnMut(&str, &Identity),
+) -> Result<HashMap<String, Identity>> {
+    let hash_started = std::time::Instant::now();
+    // 本地扫描全是同步磁盘活：读 index.json、整文件算 sha1、查身份/负缓存。
+    // 冷启动时可能要把几十个 jar 整份读一遍，必须放阻塞线程池，别占 async worker。
+    let dir_for_scan = dir.to_path_buf();
+    let files_for_scan = files.to_vec();
+    let scan = crate::core::run_blocking("扫描本地模组文件", move || {
+        scan_local(&dir_for_scan, &files_for_scan)
+    })
+    .await?;
+    let LocalScan {
+        mut result,
+        hashes,
+        index,
+        sha1_by_name,
+    } = scan;
+    // 本轮扫描的统一时间戳：负缓存只在「本次确认上游没有」时按它落盘。
+    let scanned_at = unix_now();
+    let mut report = LookupReport::default();
+    let mut emitted: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     tracing::info!(
         ms = hash_started.elapsed().as_millis(),
         hashed = hashes.len(),
@@ -922,7 +1031,7 @@ pub async fn identify_many(
     flush_results(files, &result, &mut emitted, &mut sink);
 
     if hashes.is_empty() {
-        save_index(dir, &index);
+        save_index_blocking(dir, &index).await;
         return Ok(result);
     }
 
@@ -943,8 +1052,14 @@ pub async fn identify_many(
             // 任务 panic：这一批等于没查过，交给 finalize 时不能写负缓存。
             continue;
         };
-        for (name, sha1, identity) in found {
-            save_cached(dir, &sha1, &identity);
+        if !found.is_empty() {
+            let writes: Vec<(String, Identity)> = found
+                .iter()
+                .map(|(_, sha1, identity)| (sha1.clone(), identity.clone()))
+                .collect();
+            write_identity_cache(dir, writes).await;
+        }
+        for (name, _, identity) in found {
             result.insert(name, identity);
         }
         for (_, sha1, _, _) in &rest {
@@ -990,21 +1105,34 @@ pub async fn identify_many(
         .map(|(name, sha1, path, fingerprint)| (name, sha1, path, *fingerprint))
         .collect();
     if unresolved.is_empty() {
-        finalize(dir, &index, &sha1_by_name, &result, &report, scanned_at);
+        finalize_blocking(dir, &index, &sha1_by_name, &result, &report, scanned_at).await;
         return Ok(result);
     }
-    let mut numbers: Vec<u32> = vec![0; unresolved.len()];
-    let workers = 4usize.min(unresolved.len());
-    let chunk = unresolved.len().div_ceil(workers).max(1);
-    std::thread::scope(|scope| {
-        for (out, slice) in numbers.chunks_mut(chunk).zip(unresolved.chunks(chunk)) {
-            scope.spawn(move || {
-                for (slot, (_, _, path, hint)) in out.iter_mut().zip(slice) {
-                    *slot = hint.unwrap_or_else(|| fingerprint_file(path).unwrap_or(0));
-                }
-            });
-        }
-    });
+    // 算指纹要把 jar 整份读一遍；4 路并行只是把耗时压到 1/4，仍然是阻塞活，
+    // 把路径收集成 owned 后整段放进阻塞线程池。
+    let fingerprint_inputs: Vec<(PathBuf, Option<u32>)> = unresolved
+        .iter()
+        .map(|(_, _, path, hint)| ((*path).clone(), *hint))
+        .collect();
+    let numbers = crate::core::run_blocking("计算模组指纹", move || -> Vec<u32> {
+        let mut numbers = vec![0u32; fingerprint_inputs.len()];
+        let workers = 4usize.min(fingerprint_inputs.len()).max(1);
+        let chunk = fingerprint_inputs.len().div_ceil(workers).max(1);
+        std::thread::scope(|scope| {
+            for (out, slice) in numbers
+                .chunks_mut(chunk)
+                .zip(fingerprint_inputs.chunks(chunk))
+            {
+                scope.spawn(move || {
+                    for (slot, (path, hint)) in out.iter_mut().zip(slice) {
+                        *slot = hint.unwrap_or_else(|| fingerprint_file(path).unwrap_or(0));
+                    }
+                });
+            }
+        });
+        numbers
+    })
+    .await?;
     let mut rest: Vec<(&String, &String, &PathBuf, u32)> = Vec::with_capacity(unresolved.len());
     for ((name, sha1, path, _), fingerprint) in unresolved.into_iter().zip(numbers) {
         if fingerprint == 0 {
@@ -1015,7 +1143,7 @@ pub async fn identify_many(
         rest.push((name, sha1, path, fingerprint));
     }
     if rest.is_empty() {
-        finalize(dir, &index, &sha1_by_name, &result, &report, scanned_at);
+        finalize_blocking(dir, &index, &sha1_by_name, &result, &report, scanned_at).await;
         return Ok(result);
     }
     let payload = serde_json::json!({
@@ -1120,6 +1248,7 @@ pub async fn identify_many(
             }
         }
 
+        let mut cache_writes: Vec<(String, Identity)> = Vec::new();
         for (name, sha1, path, fingerprint) in &rest {
             let Some((mod_id, _file_name)) = curse.get(fingerprint) else {
                 continue;
@@ -1137,8 +1266,11 @@ pub async fn identify_many(
                 icon_url: cf_icons.get(mod_id).cloned(),
                 enriched: true,
             };
-            save_cached(dir, sha1, &identity);
+            cache_writes.push(((*sha1).clone(), identity.clone()));
             result.insert((*name).clone(), identity);
+        }
+        if !cache_writes.is_empty() {
+            write_identity_cache(dir, cache_writes).await;
         }
     }
 
@@ -1166,7 +1298,7 @@ pub async fn identify_many(
         }
         while let Some(joined) = set.join_next().await {
             if let Ok((name, sha1, Some(identity))) = joined {
-                save_cached(dir, &sha1, &identity);
+                save_cached_blocking(dir, &sha1, &identity).await;
                 result.insert(name, identity);
                 flush_results(files, &result, &mut emitted, &mut sink);
             }
@@ -1177,7 +1309,7 @@ pub async fn identify_many(
     }
 
     flush_results(files, &result, &mut emitted, &mut sink);
-    finalize(dir, &index, &sha1_by_name, &result, &report, scanned_at);
+    finalize_blocking(dir, &index, &sha1_by_name, &result, &report, scanned_at).await;
     Ok(result)
 }
 
@@ -1236,7 +1368,7 @@ async fn by_curseforge_slug(
     while let Some(joined) = set.join_next().await {
         if let Ok((name, Some(identity))) = joined {
             if let Some(sha1) = sha1_by_name.get(&name) {
-                save_cached(dir, sha1, &identity);
+                save_cached_blocking(dir, sha1, &identity).await;
             }
             sink(&name, &identity);
             result.insert(name, identity);
@@ -1429,6 +1561,63 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// 抽出阻塞线程后的扫描逻辑要和原来的逐文件哈希结果完全一致。
+    #[test]
+    fn scan_local_hashes_match_the_streaming_helpers() {
+        let dir = temp_dir("scan_local");
+        let first = dir.join("alpha.jar");
+        let second = dir.join("beta.jar");
+        std::fs::write(&first, b"abc").unwrap();
+        std::fs::write(&second, b"alpha beta gamma").unwrap();
+        let files = vec![
+            ("alpha.jar".to_owned(), first.clone(), String::new()),
+            ("beta.jar".to_owned(), second.clone(), String::new()),
+        ];
+
+        let scan = scan_local(&dir, &files);
+
+        assert!(scan.result.is_empty());
+        assert_eq!(scan.hashes.len(), 2);
+        for (name, sha1, path, hint) in &scan.hashes {
+            assert_eq!(*sha1, sha1_file(path).unwrap(), "{name} 的 sha1 变了");
+            assert_eq!(
+                *hint,
+                Some(fingerprint_file(path).unwrap()),
+                "{name} 的指纹变了"
+            );
+            assert!(scan.sha1_by_name.get(name) == Some(sha1));
+        }
+        assert_eq!(scan.index.len(), 2);
+        assert_eq!(
+            sha1_file(&first).unwrap(),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 索引命中时不再整份读文件，但 sha1 必须和第一次扫描一致。
+    #[test]
+    fn scan_local_reuses_index_cache() {
+        let dir = temp_dir("scan_local_index");
+        let jar = dir.join("gamma.jar");
+        std::fs::write(&jar, b"gamma").unwrap();
+        let files = vec![("gamma.jar".to_owned(), jar.clone(), String::new())];
+
+        let first = scan_local(&dir, &files);
+        assert_eq!(first.hashes.len(), 1);
+        assert!(first.hashes[0].3.is_some());
+        save_index(&dir, &first.index);
+
+        let second = scan_local(&dir, &files);
+        assert_eq!(second.hashes.len(), 1);
+        assert_eq!(second.hashes[0].1, first.hashes[0].1);
+        // 走索引缓存时不用再读文件算指纹。
+        assert!(second.hashes[0].3.is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// 负缓存 TTL 读文件里记录的时间，不读 mtime：

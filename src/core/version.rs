@@ -158,7 +158,7 @@ impl VersionJson {
 pub fn merge_inherited(child: &VersionJson, parent: &VersionJson) -> VersionJson {
     let mut libraries = parent.libraries.clone();
     libraries.extend(child.libraries.iter().cloned());
-    // 同坐标去重：后出现的（子版本）赢，顺序保持第一次出现的位置。
+    // 同坐标去重：后出现的（子版本）赢，位置取最后一次出现的地方。
     let mut last_index = HashMap::new();
     for (index, library) in libraries.iter().enumerate() {
         last_index.insert(library.name.clone(), index);
@@ -201,10 +201,19 @@ pub fn merge_inherited(child: &VersionJson, parent: &VersionJson) -> VersionJson
             .asset_index
             .clone()
             .or_else(|| parent.asset_index.clone()),
-        downloads: if child.downloads.client.is_none() && child.downloads.server.is_none() {
-            parent.downloads.clone()
-        } else {
-            child.downloads.clone()
+        // 客户端/服务端下载项各自回退：加载器版本 json 只带 server 时，
+        // 客户端 jar 仍然要从父版本继承（旧实现整份 replace，会丢掉 client）。
+        downloads: Downloads {
+            client: child
+                .downloads
+                .client
+                .clone()
+                .or_else(|| parent.downloads.client.clone()),
+            server: child
+                .downloads
+                .server
+                .clone()
+                .or_else(|| parent.downloads.server.clone()),
         },
         libraries,
         arguments,
@@ -670,6 +679,42 @@ mod tests {
             merged.logging.unwrap().client.file.url,
             parent.logging.unwrap().client.file.url
         );
+    }
+
+    /// 客户端/服务端下载项要各自继承父版本：加载器 json 只写 server 时不能丢 client。
+    #[test]
+    fn merge_inherited_downloads_fall_back_per_field() {
+        let parent: VersionJson = serde_json::from_str(
+            r#"{"id":"1.20.1","downloads":{"client":{"sha1":"aaa","size":10,"url":"https://example/client.jar"},"server":{"sha1":"bbb","size":20,"url":"https://example/server.jar"}}}"#,
+        )
+        .unwrap();
+        let parent_client = parent.downloads.client.clone().unwrap();
+        let parent_server = parent.downloads.server.clone().unwrap();
+
+        // 子版本只给 server：client 从父版本继承，server 用子版本自己的。
+        let child: VersionJson = serde_json::from_str(
+            r#"{"id":"1.20.1-forge-test","mainClass":"x","libraries":[],"downloads":{"server":{"sha1":"ccc","size":30,"url":"https://example/child-server.jar"}}}"#,
+        )
+        .unwrap();
+        let merged = merge_inherited(&child, &parent);
+        assert_eq!(merged.downloads.client, Some(parent_client.clone()));
+        assert_eq!(merged.downloads.server, child.downloads.server.clone());
+
+        // 子版本完全没有 download 信息：两份都继承。
+        let empty: VersionJson =
+            serde_json::from_str(r#"{"id":"1.20.1-forge-test","mainClass":"x","libraries":[]}"#)
+                .unwrap();
+        let merged = merge_inherited(&empty, &parent);
+        assert_eq!(merged.downloads.client, Some(parent_client.clone()));
+        assert_eq!(merged.downloads.server, Some(parent_server.clone()));
+
+        // 子版本都给了：用自己的。
+        let full: VersionJson = serde_json::from_str(
+            r#"{"id":"1.20.1-forge-test","mainClass":"x","libraries":[],"downloads":{"client":{"sha1":"ddd","size":40,"url":"https://example/child-client.jar"},"server":{"sha1":"eee","size":50,"url":"https://example/child-server.jar"}}}"#,
+        )
+        .unwrap();
+        let merged = merge_inherited(&full, &parent);
+        assert_eq!(merged.downloads, full.downloads);
     }
 
     #[test]

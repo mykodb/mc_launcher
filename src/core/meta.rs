@@ -179,6 +179,42 @@ fn write_cache_meta_only(paths: &Paths, meta: &CacheMeta) -> Result<()> {
     Ok(())
 }
 
+/// 异步版 [`read_cache`]：清单可能有几 MB，解析别占 async worker。
+async fn read_cache_blocking(body: &Path, sidecar: &Path) -> Option<(VersionManifest, CacheMeta)> {
+    let body = body.to_path_buf();
+    let sidecar = sidecar.to_path_buf();
+    match crate::core::run_blocking("读取版本清单缓存", move || {
+        read_cache(&body, &sidecar)
+    })
+    .await
+    {
+        Ok(cached) => cached,
+        Err(err) => {
+            // 读缓存失败等同于没有缓存，不能因此让启动失败。
+            warn!(error = %err, "failed to read version manifest cache");
+            None
+        }
+    }
+}
+
+/// 异步版 [`write_cache`]：写清单 + sidecar 一次包进阻塞线程池。
+async fn write_cache_blocking(paths: &Paths, body: Vec<u8>, meta: CacheMeta) -> Result<()> {
+    let paths = paths.clone();
+    crate::core::run_blocking("写入版本清单缓存", move || {
+        write_cache(&paths, &body, &meta)
+    })
+    .await?
+}
+
+/// 异步版 [`write_cache_meta_only`]。
+async fn write_cache_meta_only_blocking(paths: &Paths, meta: CacheMeta) -> Result<()> {
+    let paths = paths.clone();
+    crate::core::run_blocking("写入版本清单缓存时间戳", move || {
+        write_cache_meta_only(&paths, &meta)
+    })
+    .await?
+}
+
 fn http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
@@ -277,7 +313,7 @@ where
     Fut: std::future::Future<Output = Result<FetchOutcome>>,
 {
     let (body_path, sidecar) = cache_paths(paths);
-    let cached = read_cache(&body_path, &sidecar);
+    let cached = read_cache_blocking(&body_path, &sidecar).await;
 
     if let Some((manifest, meta)) = &cached {
         let age = Duration::from_secs(now.saturating_sub(meta.fetched_at));
@@ -303,7 +339,7 @@ where
             Ok(FetchOutcome::NotModified) => {
                 if let Some((manifest, mut meta)) = cached.clone() {
                     meta.fetched_at = now;
-                    write_cache_meta_only(paths, &meta)?;
+                    write_cache_meta_only_blocking(paths, meta).await?;
                     info!(source = ?source, "version manifest not modified (304), cache timestamp refreshed");
                     return Ok(ManifestOutcome {
                         manifest,
@@ -318,7 +354,14 @@ where
                 etag,
                 last_modified,
             }) => {
-                let manifest: VersionManifest = match serde_json::from_slice(&body) {
+                // 清单正文可能有好几 MB，JSON 解析同样放进阻塞线程池。
+                // 解析失败要丢掉正文、成功要接着写缓存，所以把正文一起 move 进出。
+                let (parsed, body) = crate::core::run_blocking("解析版本清单", move || {
+                    let parsed = serde_json::from_slice::<VersionManifest>(&body);
+                    (parsed, body)
+                })
+                .await?;
+                let manifest: VersionManifest = match parsed {
                     Ok(manifest) => manifest,
                     Err(err) => {
                         // 200 但正文不是清单（镜像挂错页、返回错误页等）：当作这个源
@@ -340,7 +383,7 @@ where
                     etag,
                     last_modified,
                 };
-                write_cache(paths, &body, &meta)?;
+                write_cache_blocking(paths, body, meta).await?;
                 info!(
                     source = ?source,
                     versions = manifest.versions.len(),
@@ -363,7 +406,7 @@ where
         // 把「这次回退」记成新的抓取时间：否则同进程里每次调用都会重新打满
         // 30s × 源数 的超时，界面一直转圈。内存里的 meta 和落盘的 sidecar 一起更新。
         meta.fetched_at = now;
-        if let Err(err) = write_cache_meta_only(paths, &meta) {
+        if let Err(err) = write_cache_meta_only_blocking(paths, meta).await {
             // 落盘失败不影响本次返回：下次最多还是重试一遍网络。
             warn!(error = %err, "failed to persist refreshed cache timestamp");
         }

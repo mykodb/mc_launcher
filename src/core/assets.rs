@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -80,7 +81,7 @@ pub async fn load_index(
         safe_file_name(&index.id).with_context(|| format!("asset index id 非法：{}", index.id))?;
     let path = index_path(paths, &index_id);
     if let Ok(bytes) = tokio::fs::read(&path).await
-        && let Ok(parsed) = serde_json::from_slice::<AssetIndexFile>(&bytes)
+        && let Ok(parsed) = parse_index(bytes).await
     {
         return Ok(Some((index_id.clone(), parsed)));
     }
@@ -96,7 +97,8 @@ pub async fn load_index(
     let bytes = tokio::fs::read(&path)
         .await
         .with_context(|| format!("failed to read asset index: {}", path.display()))?;
-    let parsed: AssetIndexFile = serde_json::from_slice(&bytes)
+    let parsed = parse_index(bytes)
+        .await
         .with_context(|| format!("failed to parse asset index: {}", index_id))?;
     Ok(Some((index_id, parsed)))
 }
@@ -110,6 +112,8 @@ pub async fn ensure_assets(
     let Some((id, index)) = load_index(downloader, paths, json).await? else {
         return Ok(0);
     };
+    // 索引里可能有上万个对象；后面布置老格式目录只是借用，不必为了闭包克隆整份索引。
+    let index = Arc::new(index);
     if index.objects.is_empty() {
         info!(assets = %id, "asset index is empty, skipping");
         return Ok(0);
@@ -147,9 +151,57 @@ pub async fn ensure_assets(
     );
     downloader.stage(Stage::Assets).download_all(items).await?;
 
-    let mut moved = 0;
+    if index.virtual_ || index.map_to_resources {
+        // 数万个对象逐个建目录 + 建链，是整条 assets 步骤里唯一的同步重活：
+        // 放到阻塞线程池里跑，别卡住 runtime 上的下载/界面任务。
+        let paths_for_layout = paths.clone();
+        let index_for_layout = Arc::clone(&index);
+        let id_for_layout = id.clone();
+        let version_id = json.id.clone();
+        let (virtual_files, virtual_path, resources_path) =
+            crate::core::run_blocking("布置老版本资源目录", move || {
+                layout_legacy_dirs(
+                    &paths_for_layout,
+                    &index_for_layout,
+                    &id_for_layout,
+                    &version_id,
+                )
+            })
+            .await??;
+        if let Some(dir) = virtual_path {
+            info!(assets = %id, dir = %dir.display(), files = virtual_files, "virtual assets dir ready");
+        }
+        if let Some(dir) = resources_path {
+            info!(assets = %id, dir = %dir.display(), "resources dir ready");
+        }
+    }
+
+    Ok(index.objects.len())
+}
+
+/// 解析资源索引 JSON。索引文件可能有几 MB（上万个对象），解析放到阻塞线程池里做。
+async fn parse_index(bytes: Vec<u8>) -> Result<AssetIndexFile> {
+    crate::core::run_blocking("解析资源索引", move || {
+        serde_json::from_slice::<AssetIndexFile>(&bytes)
+    })
+    .await?
+    .map_err(|err| anyhow::anyhow!("failed to parse asset index: {err}"))
+}
+
+/// 布置老版本的 `virtual/<id>/` 和 `resources/` 目录。
+///
+/// 纯同步实现，由 [`ensure_assets`] 放进 `spawn_blocking`：每个对象都要建父目录
+/// 再建链，对象上万时是明显的阻塞活。返回（virtual 文件数, virtual 目录, resources 目录）。
+fn layout_legacy_dirs(
+    paths: &Paths,
+    index: &AssetIndexFile,
+    id: &str,
+    version_id: &str,
+) -> Result<(usize, Option<PathBuf>, Option<PathBuf>)> {
+    let mut virtual_files = 0;
+    let mut virtual_path = None;
     if index.virtual_ {
-        let dir = virtual_dir(paths, &id);
+        let dir = virtual_dir(paths, id);
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("failed to create virtual assets dir: {}", dir.display()))?;
         for (name, object) in &index.objects {
@@ -166,12 +218,13 @@ pub async fn ensure_assets(
                 })?;
             }
             link_into(&target, &link)?;
-            moved += 1;
+            virtual_files += 1;
         }
-        info!(assets = %id, dir = %dir.display(), files = moved, "virtual assets dir ready");
+        virtual_path = Some(dir);
     }
+    let mut resources_path = None;
     if index.map_to_resources {
-        let dir = paths.instances_dir().join(&json.id).join("resources");
+        let dir = paths.instances_dir().join(version_id).join("resources");
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("failed to create resources dir: {}", dir.display()))?;
         for (name, object) in &index.objects {
@@ -182,10 +235,9 @@ pub async fn ensure_assets(
             }
             link_into(&object_path(paths, &object.hash), &link)?;
         }
-        info!(assets = %id, dir = %dir.display(), "resources dir ready");
+        resources_path = Some(dir);
     }
-
-    Ok(index.objects.len())
+    Ok((virtual_files, virtual_path, resources_path))
 }
 
 /// sha1 只允许十六进制（Mojang 给的是小写 40 位，这里不强制长度）。
@@ -263,6 +315,72 @@ mod tests {
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
         link_into(&object, &link).unwrap();
         assert_eq!(std::fs::read(&link).unwrap(), b"ogg");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn layout_legacy_dirs_links_virtual_and_resources() {
+        let root =
+            std::env::temp_dir().join(format!("mc_launcher_assets_layout_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("cfg"),
+            data_dir: root.join("data"),
+        };
+        let mut objects = HashMap::new();
+        for (index, hash) in [
+            "b62ca8ecbe7b7b7a1c1c2b6b0f5b0d2b1a3c4d5e",
+            "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let object = object_path(&paths, hash);
+            std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+            std::fs::write(&object, format!("body-{index}")).unwrap();
+            let key = if index == 0 {
+                "minecraft/sounds/step/grass1.ogg"
+            } else {
+                "icons/icon.png"
+            };
+            objects.insert(
+                key.to_owned(),
+                AssetObject {
+                    hash: hash.to_owned(),
+                    size: 6,
+                },
+            );
+        }
+        let index = AssetIndexFile {
+            objects,
+            map_to_resources: true,
+            virtual_: true,
+        };
+
+        let (virtual_files, virtual_path, resources_path) =
+            layout_legacy_dirs(&paths, &index, "1.6", "1.6.4").unwrap();
+        assert_eq!(virtual_files, 2);
+        assert_eq!(virtual_path, Some(virtual_dir(&paths, "1.6")));
+        assert_eq!(
+            resources_path,
+            Some(paths.instances_dir().join("1.6.4").join("resources"))
+        );
+        assert_eq!(
+            std::fs::read(virtual_dir(&paths, "1.6").join("minecraft/sounds/step/grass1.ogg"))
+                .unwrap(),
+            b"body-0"
+        );
+        assert_eq!(
+            std::fs::read(
+                paths
+                    .instances_dir()
+                    .join("1.6.4")
+                    .join("resources/icons/icon.png")
+            )
+            .unwrap(),
+            b"body-1"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -382,10 +382,16 @@ pub async fn extract_natives(
         .download_all(plan.into_iter().map(|(item, _)| item).collect())
         .await?;
 
-    let mut total = 0;
-    for (archive, exclude) in archives {
-        total += extract_archive(&archive, &dir, &exclude)?;
-    }
+    // 解压 natives 是整份 zip 遍历 + 逐文件写盘，放阻塞线程池，别占 async worker。
+    let dir_for_extract = dir.clone();
+    let total = crate::core::run_blocking("解压 natives", move || -> Result<usize> {
+        let mut total = 0;
+        for (archive, exclude) in archives {
+            total += extract_archive(&archive, &dir_for_extract, &exclude)?;
+        }
+        Ok(total)
+    })
+    .await??;
     info!(natives = %dir.display(), files = total, "natives extracted");
     Ok(dir)
 }

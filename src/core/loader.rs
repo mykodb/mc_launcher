@@ -452,9 +452,20 @@ async fn run_client_installer(
     installer_file: &str,
 ) -> Result<String> {
     let expected = version_json_path(paths, id);
-    if is_usable_json(&expected, minecraft).await && legacy_client_patched(paths, id, &expected) {
-        info!(loader = label, loader_version, id, "loader is ready");
-        return Ok(id.to_owned());
+    // 快手路径：版本 json 可用，且（BootstrapLauncher 那代）补丁文件也齐，就不用重装。
+    // `legacy_client_patched` 会同步读 json + stat 库文件，放进阻塞线程池。
+    if is_usable_json(&expected, minecraft).await {
+        let paths_for_check = paths.clone();
+        let id_for_check = id.to_owned();
+        let json_for_check = expected.clone();
+        let patched = crate::core::run_blocking("检查加载器安装结果", move || {
+            legacy_client_patched(&paths_for_check, &id_for_check, &json_for_check)
+        })
+        .await?;
+        if patched {
+            info!(loader = label, loader_version, id, "loader is ready");
+            return Ok(id.to_owned());
+        }
     }
     if expected.is_file() {
         warn!(path = %expected.display(), "{label} version json is unusable; reinstalling");
@@ -471,7 +482,13 @@ async fn run_client_installer(
 
     // 安装器本身是个 Java 程序，用该版本要求的 Java 跑。
     let required = java::required_major(&vanilla);
-    let installs = java::scan_cached(platform, paths, config, false);
+    // Java 探测要扫候选目录、读缓存、stat 可执行文件，偶尔还会全盘扫描：同步重活。
+    let paths_for_scan = paths.clone();
+    let config_for_scan = config.clone();
+    let installs = crate::core::run_blocking("扫描 Java 运行时", move || {
+        java::scan_cached(platform, &paths_for_scan, &config_for_scan, false)
+    })
+    .await?;
     let installer_java = match java::pick(&installs, required) {
         Pick::Exact(java) | Pick::Newer(java) => java.java_exe(platform),
         Pick::Missing => bail!(
