@@ -7,7 +7,8 @@
 //! - TTL 1 小时：没过期就直接用缓存，**不联网**；
 //! - 过期后带条件请求（If-None-Match / If-Modified-Since）去问服务器：
 //!   200 就更新缓存，304 只刷新时间戳；
-//! - 网络失败时，有旧缓存就退回过期缓存并警告，没有才报错。
+//! - 网络失败时，有旧缓存就退回过期缓存并警告，同时把这次回退记成新的抓取
+//!   时间（1 小时 TTL 内不再重试，避免每次调用都重新打满一遍超时）；没有缓存才报错。
 //!
 //! `Auto` 源会依次尝试官方与 BMCLAPI。
 
@@ -254,9 +255,29 @@ async fn fetch_from(
 
 /// 获取版本清单（优先缓存）。
 pub async fn load_manifest(config: &Config, paths: &Paths) -> Result<ManifestOutcome> {
+    let client = http_client()?;
+    let sources = candidates(config);
+    load_manifest_with(paths, &sources, unix_now(), move |source, cached| {
+        let client = client.clone();
+        async move { fetch_from(&client, &source, cached.as_ref()).await }
+    })
+    .await
+}
+
+/// [`load_manifest`] 的可注入版本：`fetch` 代替真实网络请求，TTL、多源回退、
+/// 过期缓存兜底等逻辑和线上完全一致，测试用它模拟超时 / 502 / 坏 JSON。
+async fn load_manifest_with<F, Fut>(
+    paths: &Paths,
+    sources: &[Source],
+    now: u64,
+    mut fetch: F,
+) -> Result<ManifestOutcome>
+where
+    F: FnMut(Source, Option<CacheMeta>) -> Fut,
+    Fut: std::future::Future<Output = Result<FetchOutcome>>,
+{
     let (body_path, sidecar) = cache_paths(paths);
     let cached = read_cache(&body_path, &sidecar);
-    let now = unix_now();
 
     if let Some((manifest, meta)) = &cached {
         let age = Duration::from_secs(now.saturating_sub(meta.fetched_at));
@@ -273,12 +294,12 @@ pub async fn load_manifest(config: &Config, paths: &Paths) -> Result<ManifestOut
         );
     }
 
-    let client = http_client()?;
-    let cached_meta = cached.as_ref().map(|(_, meta)| meta);
+    let cached_meta = cached.as_ref().map(|(_, meta)| meta.clone());
     let mut last_error: Option<anyhow::Error> = None;
 
-    for source in candidates(config) {
-        match fetch_from(&client, &source, cached_meta).await {
+    for source in sources {
+        let source = source.clone();
+        match fetch(source.clone(), cached_meta.clone()).await {
             Ok(FetchOutcome::NotModified) => {
                 if let Some((manifest, mut meta)) = cached.clone() {
                     meta.fetched_at = now;
@@ -297,8 +318,23 @@ pub async fn load_manifest(config: &Config, paths: &Paths) -> Result<ManifestOut
                 etag,
                 last_modified,
             }) => {
-                let manifest: VersionManifest =
-                    serde_json::from_slice(&body).context("failed to parse version manifest")?;
+                let manifest: VersionManifest = match serde_json::from_slice(&body) {
+                    Ok(manifest) => manifest,
+                    Err(err) => {
+                        // 200 但正文不是清单（镜像挂错页、返回错误页等）：当作这个源
+                        // 失败，继续试下一个源；全部失败时下面还能回落过期缓存。
+                        let url = source.map_url(MANIFEST_URL);
+                        warn!(
+                            source = ?source,
+                            error = %err,
+                            "version manifest body is not valid JSON, trying next source"
+                        );
+                        last_error = Some(
+                            anyhow::Error::new(err).context(format!("版本清单解析失败：{url}")),
+                        );
+                        continue;
+                    }
+                };
                 let meta = CacheMeta {
                     fetched_at: now,
                     etag,
@@ -322,15 +358,22 @@ pub async fn load_manifest(config: &Config, paths: &Paths) -> Result<ManifestOut
         }
     }
 
-    if let Some((manifest, _)) = cached {
+    if let Some((manifest, mut meta)) = cached {
         warn!("all download sources failed, falling back to stale cache");
+        // 把「这次回退」记成新的抓取时间：否则同进程里每次调用都会重新打满
+        // 30s × 源数 的超时，界面一直转圈。内存里的 meta 和落盘的 sidecar 一起更新。
+        meta.fetched_at = now;
+        if let Err(err) = write_cache_meta_only(paths, &meta) {
+            // 落盘失败不影响本次返回：下次最多还是重试一遍网络。
+            warn!(error = %err, "failed to persist refreshed cache timestamp");
+        }
         return Ok(ManifestOutcome {
             manifest,
             state: CacheState::StaleFallback,
         });
     }
 
-    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no available download source")))
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("没有可用的下载源")))
 }
 
 #[cfg(test)]
@@ -407,5 +450,108 @@ mod tests {
         std::fs::write(&body_path, "{ not json").unwrap();
         assert!(read_cache(&body_path, &sidecar).is_none());
         std::fs::remove_dir_all(&paths.data_dir).unwrap();
+    }
+
+    /// 回归 P1：一个源 200 但正文不是清单（镜像挂错页/错误页）时，换下一个源，
+    /// 不能 `?` 直接冒泡把整次获取打断。
+    #[tokio::test]
+    async fn invalid_json_from_one_source_falls_back_to_next() {
+        let paths = temp_paths("parse_fallback");
+        let sources = [Source::Official, Source::Bmclapi];
+        let now = 1_800_000_000;
+        let outcome = load_manifest_with(&paths, &sources, now, |source, _| async move {
+            match source {
+                Source::Official => Ok(FetchOutcome::Fetched {
+                    body: b"<html>502 Bad Gateway</html>".to_vec(),
+                    etag: None,
+                    last_modified: None,
+                }),
+                _ => Ok(FetchOutcome::Fetched {
+                    body: SAMPLE.as_bytes().to_vec(),
+                    etag: Some("\"v2\"".to_owned()),
+                    last_modified: None,
+                }),
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.state, CacheState::Downloaded);
+        assert_eq!(outcome.manifest.len(), 3);
+        let (body_path, sidecar) = cache_paths(&paths);
+        let (cached, meta) = read_cache(&body_path, &sidecar).unwrap();
+        assert_eq!(cached.len(), 3);
+        assert_eq!(meta.fetched_at, now);
+
+        std::fs::remove_dir_all(&paths.data_dir).unwrap();
+    }
+
+    /// 回归 P1：所有源都失败、回退过期缓存时，要把这次回退的时间写进 sidecar，
+    /// 之后 TTL 内再调用不再打网络（旧实现每次调用都重新打满超时）。
+    #[tokio::test]
+    async fn stale_fallback_refreshes_fetched_at_and_stops_retrying() {
+        let paths = temp_paths("stale_backoff");
+        let now = 1_800_000_000u64;
+        let expired = CacheMeta {
+            fetched_at: now - CACHE_TTL.as_secs() - 60,
+            etag: Some("W/\"old\"".to_owned()),
+            last_modified: None,
+        };
+        write_cache(&paths, SAMPLE.as_bytes(), &expired).unwrap();
+
+        let sources = [Source::Official];
+        let mut calls = 0usize;
+        let outcome = load_manifest_with(&paths, &sources, now, |_, _| {
+            calls += 1;
+            async { Err(anyhow::anyhow!("模拟超时")) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome.state, CacheState::StaleFallback);
+        assert_eq!(calls, 1);
+
+        let (body_path, sidecar) = cache_paths(&paths);
+        let (cached, meta) = read_cache(&body_path, &sidecar).unwrap();
+        assert_eq!(cached.len(), 3);
+        assert_eq!(meta.fetched_at, now);
+        // 旧 ETag 保留，网络恢复后还能带条件请求。
+        assert_eq!(meta.etag.as_deref(), Some("W/\"old\""));
+
+        // 同进程里的下一次调用：TTL 内直接命中，不再联网。
+        let mut calls_after = 0usize;
+        let outcome = load_manifest_with(&paths, &sources, now + 30, |_, _| {
+            calls_after += 1;
+            async { Err(anyhow::anyhow!("不应该联网")) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls_after, 0);
+        assert!(matches!(
+            outcome.state,
+            CacheState::Fresh(age) if age == Duration::from_secs(30)
+        ));
+
+        std::fs::remove_dir_all(&paths.data_dir).unwrap();
+    }
+
+    /// 没有缓存、所有源正文都无效时，返回中文解析错误（不是英文冒泡）。
+    #[tokio::test]
+    async fn invalid_manifest_without_cache_reports_chinese_error() {
+        let paths = temp_paths("parse_error");
+        let sources = [Source::Official];
+        let err = load_manifest_with(&paths, &sources, 1_800_000_000, |_, _| async {
+            Ok(FetchOutcome::Fetched {
+                body: b"{ not a manifest }".to_vec(),
+                etag: None,
+                last_modified: None,
+            })
+        })
+        .await
+        .unwrap_err();
+
+        let text = format!("{err:#}");
+        assert!(text.contains("版本清单解析失败"), "错误文案不对：{text}");
+
+        std::fs::remove_dir_all(&paths.data_dir).ok();
     }
 }

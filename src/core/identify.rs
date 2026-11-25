@@ -29,7 +29,11 @@ const CACHE_TTL_SECS: u64 = 14 * 24 * 60 * 60;
 /// 查不到的项目记 7 天，避免每次重查。
 const MISS_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 /// 「查不到」记录的格式版本，认领规则一改就升，旧记录自动失效。
-const MISS_VERSION: &str = "v3";
+///
+/// v4 起记录时间改存在文件内容里（见 [`MissRecord`]）；v3 及更早的纯文本记录
+/// 读不出时间戳，一律视为过期重查一次——它们的 mtime 会被旧代码在每次扫描时
+/// 重写刷新，本身已经不可信（正是负缓存永不过期的原因）。
+const MISS_VERSION: u32 = 4;
 
 /// 一个 jar 对应的上游项目。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +67,18 @@ impl Identity {
 struct Cached {
     sha1: String,
     identity: Identity,
+}
+
+/// 「上游确认没有这个文件」的负缓存记录。
+///
+/// 时间戳必须存在文件内容里：旧实现靠文件 mtime 判 TTL，但每次扫描都会重写
+/// 这个文件、刷新 mtime，导致 7 天有效期永远不到期。
+#[derive(Debug, Serialize, Deserialize)]
+struct MissRecord {
+    /// 规则版本；和 [`MISS_VERSION`] 不一致就视为过期。
+    version: u32,
+    /// 最后确认「上游没有」的时间（Unix 秒）。
+    at: u64,
 }
 
 /// 客户端：超时比默认可疑的长一点，镜像冷查询慢。
@@ -518,26 +534,48 @@ fn miss_path(dir: &Path, sha1: &str) -> PathBuf {
     cache_dir(dir).join(format!("{sha1}.miss"))
 }
 
-/// 这个哈希之前查过、上游确实没有（7 天内不再重查）。
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// 读负缓存里记录的「最后确认时间」（Unix 秒）。
+///
+/// 旧格式（v3 及更早：文件里只有版本号，时间靠 mtime）解析不出时间戳，这里返回
+/// `None` 视为过期。旧格式不能退回用 mtime 判 TTL：那段 mtime 会被旧代码反复
+/// 刷新，不可信。
+fn read_miss_at(dir: &Path, sha1: &str) -> Option<u64> {
+    let text = std::fs::read_to_string(miss_path(dir, sha1)).ok()?;
+    let record: MissRecord = serde_json::from_str(&text).ok()?;
+    (record.version == MISS_VERSION).then_some(record.at)
+}
+
+/// 这个哈希之前是否成功确认上游没有、且还在 7 天有效期内。
 ///
 /// 认领规则改了就升 `MISS_VERSION`，旧的「查不到」记录会自动作废重查。
 fn known_missing(dir: &Path, sha1: &str) -> bool {
-    let path = miss_path(dir, sha1);
-    let Ok(modified) = std::fs::metadata(&path).and_then(|meta| meta.modified()) else {
-        return false;
-    };
-    if std::fs::read(&path).ok().as_deref() != Some(MISS_VERSION.as_bytes()) {
-        return false;
-    }
-    modified
-        .elapsed()
-        .map(|age| age.as_secs() < MISS_TTL_SECS)
-        .unwrap_or(false)
+    known_missing_at(dir, sha1, unix_now())
 }
 
-fn save_missing(dir: &Path, sha1: &str) {
+fn known_missing_at(dir: &Path, sha1: &str, now: u64) -> bool {
+    let Some(at) = read_miss_at(dir, sha1) else {
+        return false;
+    };
+    now.saturating_sub(at) < MISS_TTL_SECS
+}
+
+/// 写负缓存，记录时间用当前时间。只有「本次真的成功查过上游」才允许调用。
+fn save_missing_at(dir: &Path, sha1: &str, now: u64) {
     let _ = std::fs::create_dir_all(cache_dir(dir));
-    let _ = std::fs::write(miss_path(dir, sha1), MISS_VERSION.as_bytes());
+    let record = MissRecord {
+        version: MISS_VERSION,
+        at: now,
+    };
+    if let Ok(text) = serde_json::to_string(&record) {
+        let _ = crate::core::config::atomic_write(&miss_path(dir, sha1), text.as_bytes());
+    }
 }
 
 /// 文件名 + 大小 + mtime → sha1 的索引，避免每次打开都重新哈希整批 jar。
@@ -587,40 +625,102 @@ fn save_cached(dir: &Path, sha1: &str, identity: &Identity) {
     }
 }
 
+/// 本次识别里每个 sha1 的上游查询结论，交给 [`finalize`] 决定要不要写负缓存。
+///
+/// 只统计 sha1 / fingerprint 这类**确定性反查**：按项目 id 或 jar 显示名猜的兜底
+/// 路径既不能证明上游没有，失败也不代表上游不可达，所以不参与这个判断。
+#[derive(Debug, Default)]
+struct LookupReport {
+    states: HashMap<String, LookupState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LookupState {
+    /// 本次确实成功问过上游，上游明确回答「没有这个文件」。
+    NotFound,
+    /// 本次没问成：请求失败、超时、HTTP 非 2xx、响应解析失败、本地读文件失败。
+    Unavailable,
+}
+
+impl LookupReport {
+    /// 记「成功问过、上游确认没有」。已经记成 `Unavailable` 的不再升级：
+    /// 同一批里只要有一条路径失败，就不能断定上游一定没有。
+    fn confirmed_missing(&mut self, sha1: &str) {
+        self.states
+            .entry(sha1.to_owned())
+            .or_insert(LookupState::NotFound);
+    }
+
+    /// 记「本次没问成」。网络错误必须压掉同批里别的成功结果，避免一次成功
+    /// 掩盖另一条路径的失败。
+    fn unavailable(&mut self, sha1: &str) {
+        self.states
+            .insert(sha1.to_owned(), LookupState::Unavailable);
+    }
+
+    fn unavailable_all<'a>(&mut self, sha1s: impl IntoIterator<Item = &'a String>) {
+        for sha1 in sha1s {
+            self.unavailable(sha1);
+        }
+    }
+
+    /// 只有「本次真的成功确认上游没有」的 sha1 才允许写/刷新负缓存。
+    fn should_cache_miss(&self, sha1: &str) -> bool {
+        self.states.get(sha1) == Some(&LookupState::NotFound)
+    }
+}
+
 fn finalize(
     dir: &Path,
     index: &HashMap<String, String>,
     sha1_by_name: &HashMap<String, String>,
     result: &HashMap<String, Identity>,
+    report: &LookupReport,
+    now: u64,
 ) {
     for (name, sha1) in sha1_by_name {
-        if !result.contains_key(name) {
-            save_missing(dir, sha1);
+        if result.contains_key(name) {
+            continue;
+        }
+        // 只刷新「本次真的问过上游、确认没有」的记录。网络失败或本轮根本没查的
+        // （比如还在 7 天有效期里被跳过的）保持原记录不动，免得一次镜像抖动
+        // 就给负缓存续命。
+        if report.should_cache_miss(sha1) {
+            save_missing_at(dir, sha1, now);
         }
     }
     save_index(dir, index);
 }
 
 /// 一批 sha1 的 Modrinth version_files 查询，返回 sha1 →（项目、版本名、版本号）。
+///
+/// 返回 `None` 表示这次没问成（请求失败、超时、HTTP 非 2xx、响应解析失败），
+/// 和「上游明确回答没有这些文件」（`Some(空表)`）必须区分开：前者不能写负缓存。
 async fn version_files_chunk(
     client: &reqwest::Client,
     chunk: Vec<(String, String, PathBuf, Option<u32>)>,
-) -> HashMap<String, (String, String, String)> {
+) -> Option<HashMap<String, (String, String, String)>> {
     let payload = serde_json::json!({
         "hashes": chunk.iter().map(|(_, sha1, _, _)| sha1.clone()).collect::<Vec<_>>(),
         "algorithm": "sha1",
     });
-    let Ok(response) = client
+    let response = client
         .post(format!("{MODRINTH_BASE}/v2/version_files"))
         .json(&payload)
         .send()
         .await
-    else {
-        return HashMap::new();
-    };
-    let Ok(body) = response.json::<HashMap<String, serde_json::Value>>().await else {
-        return HashMap::new();
-    };
+        .ok()?;
+    if !response.status().is_success() {
+        tracing::warn!(
+            status = %response.status(),
+            "version_files lookup failed"
+        );
+        return None;
+    }
+    let body = response
+        .json::<HashMap<String, serde_json::Value>>()
+        .await
+        .ok()?;
     let mut found = HashMap::new();
     for (sha1, value) in body {
         let project = value
@@ -643,21 +743,25 @@ async fn version_files_chunk(
             .to_owned();
         found.insert(sha1, (project, name, version));
     }
-    found
+    Some(found)
 }
 
 /// 一条识别链：先查这批 sha1 的版本，再查这批项目的标题/图标。
-/// 返回已认出（文件名、sha1、身份）和没认出的文件。
+/// 返回已认出（文件名、sha1、身份）、没认出的文件，以及这批 sha1 是否真的
+/// 成功问过上游（查询失败时 `rest` 里是原样的整批文件，且不能当「确认没有」）。
 async fn modrinth_chain(
     client: &reqwest::Client,
     chunk: Vec<(String, String, PathBuf, Option<u32>)>,
 ) -> (
     Vec<(String, String, Identity)>,
     Vec<(String, String, PathBuf, Option<u32>)>,
+    bool,
 ) {
-    let versions = version_files_chunk(client, chunk.clone()).await;
+    let Some(versions) = version_files_chunk(client, chunk.clone()).await else {
+        return (Vec::new(), chunk, false);
+    };
     if versions.is_empty() {
-        return (Vec::new(), chunk);
+        return (Vec::new(), chunk, true);
     }
     let mut project_ids: Vec<String> = versions
         .values()
@@ -702,7 +806,7 @@ async fn modrinth_chain(
             },
         ));
     }
-    (found, rest)
+    (found, rest, true)
 }
 
 /// 批量拿项目标题和图标地址。响应里的简介等字段直接丢弃。
@@ -752,6 +856,9 @@ pub async fn identify_many(
     let mut hashes: Vec<(String, String, PathBuf, Option<u32>)> = Vec::new();
     let hash_started = std::time::Instant::now();
     let mut index = load_index(dir);
+    // 本轮扫描的统一时间戳：负缓存只在「本次确认上游没有」时按它落盘。
+    let scanned_at = unix_now();
+    let mut report = LookupReport::default();
     let mut sha1_by_name: HashMap<String, String> = HashMap::new();
     for (name, path, _id) in files {
         let key = file_key(path);
@@ -816,12 +923,22 @@ pub async fn identify_many(
     }
     let mut missing: Vec<(String, String, PathBuf, Option<u32>)> = Vec::new();
     while let Some(joined) = inflight.join_next().await {
-        let Ok((found, rest)) = joined else {
+        let Ok((found, rest, queried)) = joined else {
+            // 任务 panic：这一批等于没查过，交给 finalize 时不能写负缓存。
             continue;
         };
         for (name, sha1, identity) in found {
             save_cached(dir, &sha1, &identity);
             result.insert(name, identity);
+        }
+        for (_, sha1, _, _) in &rest {
+            if queried {
+                // version_files 成功：上游明确回答「这批 sha1 都没有」。
+                report.confirmed_missing(sha1.as_str());
+            } else {
+                // 请求失败/超时/HTTP 非 2xx：网络问题不能当成「确认没有」。
+                report.unavailable(sha1.as_str());
+            }
         }
         missing.extend(rest);
         flush_results(files, &result, &mut emitted, &mut sink);
@@ -830,6 +947,7 @@ pub async fn identify_many(
 
     // 1.5 CurseForge 按 jar 里的 mod id 找项目：只在 Modrinth 没认出来时才做，
     //     这一步每个文件要连好几次网，不能对全量跑。
+    //     它是按名字猜的兜底，没认出也不代表上游没有，所以不参与负缓存判定。
     let skip: std::collections::HashSet<String> = files
         .iter()
         .filter(|(name, _, _)| result.contains_key(name))
@@ -856,7 +974,7 @@ pub async fn identify_many(
         .map(|(name, sha1, path, fingerprint)| (name, sha1, path, *fingerprint))
         .collect();
     if unresolved.is_empty() {
-        finalize(dir, &index, &sha1_by_name, &result);
+        finalize(dir, &index, &sha1_by_name, &result, &report, scanned_at);
         return Ok(result);
     }
     let mut numbers: Vec<u32> = vec![0; unresolved.len()];
@@ -871,61 +989,84 @@ pub async fn identify_many(
             });
         }
     });
-    let rest: Vec<(&String, &String, &PathBuf, u32)> = unresolved
-        .into_iter()
-        .zip(numbers)
-        .filter(|(_, fingerprint)| *fingerprint != 0)
-        .map(|((name, sha1, path, _), fingerprint)| (name, sha1, path, fingerprint))
-        .collect();
+    let mut rest: Vec<(&String, &String, &PathBuf, u32)> = Vec::with_capacity(unresolved.len());
+    for ((name, sha1, path, _), fingerprint) in unresolved.into_iter().zip(numbers) {
+        if fingerprint == 0 {
+            // 本地读不出指纹（文件被删/读失败）：这条兜底路径没查成，不能写负缓存。
+            report.unavailable(sha1);
+            continue;
+        }
+        rest.push((name, sha1, path, fingerprint));
+    }
     if rest.is_empty() {
-        finalize(dir, &index, &sha1_by_name, &result);
+        finalize(dir, &index, &sha1_by_name, &result, &report, scanned_at);
         return Ok(result);
     }
     let payload = serde_json::json!({
         "fingerprints": rest.iter().map(|(_, _, _, fingerprint)| *fingerprint).collect::<Vec<_>>(),
     });
     let mut curse: HashMap<u32, (i64, String)> = HashMap::new(); // fingerprint → (modId, fileName)
+    // 指纹库这一次是不是真的查成功了；失败时整批文件都不能写负缓存。
+    let mut fingerprints_checked = false;
     if let Ok(response) = client
         .post(format!("{CURSEFORGE_BASE}/v1/fingerprints"))
         .json(&payload)
         .send()
         .await
-        && let Ok(body) = response.json::<serde_json::Value>().await
-        && let Some(matches) = body
-            .get("data")
-            .and_then(|data| data.get("exactMatches"))
-            .and_then(|matches| matches.as_array())
     {
-        for item in matches {
-            let Some(file) = item.get("file") else {
-                continue;
-            };
-            let mod_id = file.get("modId").and_then(|value| value.as_i64());
-            let file_name = file
-                .get("fileName")
-                .and_then(|value| value.as_str())
-                .unwrap_or_default()
-                .to_owned();
-            let hashes = file
-                .get("hashes")
-                .and_then(|value| value.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let mut fingerprint = 0;
-            for hash in hashes {
-                if hash.get("algo").and_then(|value| value.as_i64()) == Some(2)
-                    && let Some(value) = hash.get("value").and_then(|value| value.as_str())
-                    && let Ok(parsed) = u32::from_str_radix(value, 16)
+        if !response.status().is_success() {
+            tracing::warn!(
+                status = %response.status(),
+                "curseforge fingerprint lookup failed"
+            );
+        } else if let Ok(body) = response.json::<serde_json::Value>().await
+            && let Some(matches) = body
+                .get("data")
+                .and_then(|data| data.get("exactMatches"))
+                .and_then(|matches| matches.as_array())
+        {
+            fingerprints_checked = true;
+            for item in matches {
+                let Some(file) = item.get("file") else {
+                    continue;
+                };
+                let mod_id = file.get("modId").and_then(|value| value.as_i64());
+                let file_name = file
+                    .get("fileName")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let hashes = file
+                    .get("hashes")
+                    .and_then(|value| value.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut fingerprint = 0;
+                for hash in hashes {
+                    if hash.get("algo").and_then(|value| value.as_i64()) == Some(2)
+                        && let Some(value) = hash.get("value").and_then(|value| value.as_str())
+                        && let Ok(parsed) = u32::from_str_radix(value, 16)
+                    {
+                        fingerprint = parsed;
+                    }
+                }
+                if let Some(mod_id) = mod_id
+                    && fingerprint != 0
                 {
-                    fingerprint = parsed;
+                    curse.insert(fingerprint, (mod_id, file_name));
                 }
             }
-            if let Some(mod_id) = mod_id
-                && fingerprint != 0
-            {
-                curse.insert(fingerprint, (mod_id, file_name));
+        }
+    }
+    if fingerprints_checked {
+        // 上游指纹库里没有的 sha1 = 确认没有。
+        for (_, sha1, _, fingerprint) in &rest {
+            if !curse.contains_key(fingerprint) {
+                report.confirmed_missing(sha1.as_str());
             }
         }
+    } else {
+        report.unavailable_all(rest.iter().map(|(_, sha1, _, _)| *sha1));
     }
     if !curse.is_empty() {
         // 项目名：一次批量。
@@ -989,6 +1130,7 @@ pub async fn identify_many(
 
     // 3. 指纹这条路对 jar 基本不灵（上游存的值不是原始字节的 murmur2），
     //    最后用 jar 里的显示名猜项目 slug，再靠 sha1 对项目文件列表确认归属。
+    //    同 1.5：猜不中不是「上游没有」，不参与负缓存判定。
     let leftovers: Vec<(String, String, PathBuf)> = rest
         .iter()
         .filter(|(name, _, _, _)| !result.contains_key(*name))
@@ -1019,7 +1161,7 @@ pub async fn identify_many(
     }
 
     flush_results(files, &result, &mut emitted, &mut sink);
-    finalize(dir, &index, &sha1_by_name, &result);
+    finalize(dir, &index, &sha1_by_name, &result, &report, scanned_at);
     Ok(result)
 }
 
@@ -1262,5 +1404,124 @@ mod tests {
             "a9993e364706816aba3e25717850c26c9cd0d89d"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 每个用例一个独立临时目录，并行跑测试不会互相踩。
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("mc_launcher_identify_{tag}_{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 负缓存 TTL 读文件里记录的时间，不读 mtime：
+    /// 文件刚被写过（mtime 是现在），只要记录的时间超过 7 天就必须过期。
+    #[test]
+    fn miss_ttl_uses_recorded_timestamp_not_mtime() {
+        let dir = temp_dir("miss_ttl");
+        let sha1 = "a".repeat(40);
+        let old = 1_000_000;
+
+        save_missing_at(&dir, &sha1, old);
+        // 文件是刚写的，mtime 很新，但记录时间已经过期。
+        let modified = std::fs::metadata(miss_path(&dir, &sha1))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(modified.elapsed().unwrap().as_secs() < 60);
+        assert!(!known_missing_at(&dir, &sha1, old + MISS_TTL_SECS));
+        // 没过 7 天则仍然有效。
+        assert!(known_missing_at(&dir, &sha1, old + MISS_TTL_SECS - 1));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 旧格式（v3 及更早：文件里只存版本号、时间靠 mtime）一律当过期，
+    /// 不能退回用 mtime 判——那段 mtime 会被旧代码每次扫描重写刷新。
+    #[test]
+    fn legacy_miss_record_is_treated_as_expired() {
+        let dir = temp_dir("miss_legacy");
+        let sha1 = "b".repeat(40);
+        std::fs::create_dir_all(cache_dir(&dir)).unwrap();
+        std::fs::write(miss_path(&dir, &sha1), b"v3").unwrap();
+
+        assert_eq!(read_miss_at(&dir, &sha1), None);
+        assert!(!known_missing(&dir, &sha1));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 回归 P0：网络失败的那一轮 finalize 既不能新建 miss，也不能给旧记录续命
+    /// （旧代码每次 finalize 都重写所有未识别文件，导致 7 天 TTL 永不到期）。
+    #[test]
+    fn finalize_does_not_write_miss_after_network_failure() {
+        let dir = temp_dir("miss_net_fail");
+        let sha1 = "c".repeat(40);
+        let fresh_sha1 = "d".repeat(40);
+        let old = 1_000_000;
+        save_missing_at(&dir, &sha1, old);
+
+        let mut report = LookupReport::default();
+        report.unavailable(&sha1);
+        report.unavailable(&fresh_sha1);
+        let mut sha1_by_name = HashMap::new();
+        sha1_by_name.insert("cached.jar".to_owned(), sha1.clone());
+        sha1_by_name.insert("new.jar".to_owned(), fresh_sha1.clone());
+        finalize(
+            &dir,
+            &HashMap::new(),
+            &sha1_by_name,
+            &HashMap::new(),
+            &report,
+            old + 10 * MISS_TTL_SECS,
+        );
+
+        // 旧记录时间戳没被刷新，仍然按老时间过期。
+        assert_eq!(read_miss_at(&dir, &sha1), Some(old));
+        assert!(!known_missing_at(&dir, &sha1, old + MISS_TTL_SECS));
+        // 从没确认过的文件不会因为一次失败就留下负缓存。
+        assert!(!miss_path(&dir, &fresh_sha1).exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 成功确认「上游没有」才会写 miss；满 7 天后重新可查。
+    #[test]
+    fn confirmed_miss_is_recorded_and_expires_after_ttl() {
+        let dir = temp_dir("miss_confirmed");
+        let sha1 = "e".repeat(40);
+        let now = 5_000_000;
+        let mut report = LookupReport::default();
+        report.confirmed_missing(&sha1);
+        let mut sha1_by_name = HashMap::new();
+        sha1_by_name.insert("bar.jar".to_owned(), sha1.clone());
+        finalize(
+            &dir,
+            &HashMap::new(),
+            &sha1_by_name,
+            &HashMap::new(),
+            &report,
+            now,
+        );
+
+        assert_eq!(read_miss_at(&dir, &sha1), Some(now));
+        assert!(known_missing_at(&dir, &sha1, now + MISS_TTL_SECS - 1));
+        // TTL 到期后可重查（旧实现因为 mtime 被反复刷新，这一步永远到不了）。
+        assert!(!known_missing_at(&dir, &sha1, now + MISS_TTL_SECS));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 同一批里只要有一条路径失败，失败状态就不能被别的成功结果盖掉。
+    #[test]
+    fn unavailable_is_not_upgraded_by_later_confirmation() {
+        let mut report = LookupReport::default();
+        report.unavailable("abc");
+        report.confirmed_missing("abc");
+        assert!(!report.should_cache_miss("abc"));
+
+        report.confirmed_missing("def");
+        assert!(report.should_cache_miss("def"));
     }
 }
