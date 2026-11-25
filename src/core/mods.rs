@@ -911,14 +911,10 @@ pub fn set_enabled(path: &Path, enabled: bool) -> Result<PathBuf> {
             .zip(std::fs::metadata(path).ok())
             .is_some_and(|(a, b)| a.len() == b.len());
         if !same_size {
-            bail!(
-                "同名文件已存在且内容不同，请手动处理：{}",
-                target.display()
-            );
+            bail!("同名文件已存在且内容不同，请手动处理：{}", target.display());
         }
-        std::fs::remove_file(&target).with_context(|| {
-            format!("failed to remove duplicate {}", target.display())
-        })?;
+        std::fs::remove_file(&target)
+            .with_context(|| format!("failed to remove duplicate {}", target.display()))?;
     }
     std::fs::rename(path, &target).with_context(|| {
         format!(
@@ -988,10 +984,7 @@ fn split_name(name: &str) -> (String, String) {
     if let Some(inner) = name.strip_suffix(DISABLED_SUFFIX)
         && let Some((stem, ext)) = inner.rsplit_once('.')
     {
-        return (
-            stem.to_owned(),
-            format!(".{ext}{DISABLED_SUFFIX}"),
-        );
+        return (stem.to_owned(), format!(".{ext}{DISABLED_SUFFIX}"));
     }
     if let Some((stem, ext)) = name.rsplit_once('.') {
         return (stem.to_owned(), format!(".{ext}"));
@@ -1331,27 +1324,27 @@ fn parse_mods_toml(bytes: &[u8], jar_name: &str, platform: Platform) -> Result<V
             .find(|(key, _)| key.eq_ignore_ascii_case(&id))
             .map(|(_, deps)| deps.as_slice())
             .unwrap_or(&[]);
-        let depends =
-            deps.iter()
-                .map(|dependency| Dependency {
-                    id: dependency.mod_id.clone(),
-                    // 有 type 就按 type 判，REQUIRED/没写算强制，OPTIONAL 之类不算。
-                    mandatory: dependency.mandatory.unwrap_or_else(|| {
-                        dependency
-                            .kind
-                            .as_deref()
-                            .is_none_or(|kind| kind.eq_ignore_ascii_case("required"))
-                    }),
-                    version_range: dependency.version_range.clone(),
-                    side: dependency.side.as_deref().map(|side| {
-                        match side.to_ascii_lowercase().as_str() {
-                            "client" => Side::ClientOnly,
-                            "server" => Side::ServerOnly,
-                            _ => Side::ClientOnly,
-                        }
-                    }),
-                })
-                .collect();
+        let depends = deps
+            .iter()
+            .map(|dependency| Dependency {
+                id: dependency.mod_id.clone(),
+                // 有 type 就按 type 判，REQUIRED/没写算强制，OPTIONAL 之类不算。
+                mandatory: dependency.mandatory.unwrap_or_else(|| {
+                    dependency
+                        .kind
+                        .as_deref()
+                        .is_none_or(|kind| kind.eq_ignore_ascii_case("required"))
+                }),
+                version_range: dependency.version_range.clone(),
+                side: dependency.side.as_deref().map(|side| {
+                    match side.to_ascii_lowercase().as_str() {
+                        "client" => Side::ClientOnly,
+                        "server" => Side::ServerOnly,
+                        _ => Side::ClientOnly,
+                    }
+                }),
+            })
+            .collect();
 
         out.push(ModMetadata {
             platform,
@@ -1570,10 +1563,8 @@ fn maven_range(range: &str, version: &str) -> Option<bool> {
     match fields.as_slice() {
         // `[1.12.2]` 这种单值当精确匹配（1.0 与 1.0.0 视为同一个版本）。
         [single] if !single.is_empty() => Some(
-            compare_versions(
-                &normalize_version(version),
-                &normalize_version(single),
-            ) == std::cmp::Ordering::Equal,
+            compare_versions(&normalize_version(version), &normalize_version(single))
+                == std::cmp::Ordering::Equal,
         ),
         // 正常的 `[a,b)` / `(,b]` / `[a,)`。
         [lower, upper] => {
@@ -2055,10 +2046,7 @@ versionRange = "[26.1.2,)"
 "#;
         let inner_home = temp_home("multi_mod_inner");
         let inner_jar = inner_home.join("anvillib.jar");
-        write_jar(
-            &inner_jar,
-            &[("META-INF/neoforge.mods.toml", lib)],
-        );
+        write_jar(&inner_jar, &[("META-INF/neoforge.mods.toml", lib)]);
         let inner_bytes = std::fs::read(&inner_jar).unwrap();
 
         let outer = br#"
@@ -2129,9 +2117,18 @@ versionRange = "[2.0.0+snapshot.533,)"
         assert_eq!(version_satisfies("~1.20", "1.20.4"), Some(true));
         assert_eq!(version_satisfies("???", "1.0"), None);
         // 并集：任一段满足即可。
-        assert_eq!(version_satisfies("[46,47.1.3],[47.1.43,)", "47.4.0"), Some(true));
-        assert_eq!(version_satisfies("[46,47.1.3],[47.1.43,)", "46.5"), Some(true));
-        assert_eq!(version_satisfies("[46,47.1.3],[47.1.43,)", "47.1.20"), Some(false));
+        assert_eq!(
+            version_satisfies("[46,47.1.3],[47.1.43,)", "47.4.0"),
+            Some(true)
+        );
+        assert_eq!(
+            version_satisfies("[46,47.1.3],[47.1.43,)", "46.5"),
+            Some(true)
+        );
+        assert_eq!(
+            version_satisfies("[46,47.1.3],[47.1.43,)", "47.1.20"),
+            Some(false)
+        );
         // 作者写坏的多元素区间：判断不了，返回 None（记提示，不报错）。
         assert_eq!(version_satisfies("[1.20,1.20.1,1.20.2]", "1.20.1"), None);
     }
