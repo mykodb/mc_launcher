@@ -304,13 +304,34 @@ fn extract_overrides(archive: &Path, dir: &Path, set: &OverrideSet) -> Result<Ov
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("创建目录失败：{}", parent.display()))?;
         }
-        let mut out = std::fs::File::create(&target)
-            .with_context(|| format!("写入失败：{}", target.display()))?;
-        let mut buffer = Vec::new();
-        entry
-            .read_to_end(&mut buffer)
-            .with_context(|| format!("解压失败：{relative}"))?;
-        std::io::Write::write_all(&mut out, &buffer)?;
+        // 先写同目录临时文件再原子改名：中途失败不会留下半截被当成成品的文件。
+        let temp = target.with_file_name(format!(
+            ".{}.part-{}",
+            target
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "override".to_owned()),
+            std::process::id()
+        ));
+        let result = (|| -> Result<()> {
+            let mut out = std::fs::File::create(&temp)
+                .with_context(|| format!("写入失败：{}", temp.display()))?;
+            let mut buffer = Vec::new();
+            entry
+                .read_to_end(&mut buffer)
+                .with_context(|| format!("解压失败：{relative}"))?;
+            std::io::Write::write_all(&mut out, &buffer)
+                .with_context(|| format!("写入失败：{}", temp.display()))?;
+            out.sync_all()
+                .with_context(|| format!("刷盘失败：{}", temp.display()))?;
+            std::fs::rename(&temp, &target)
+                .with_context(|| format!("改名失败：{} -> {}", temp.display(), target.display()))?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error);
+        }
         outcome.extracted += 1;
     }
     Ok(outcome)

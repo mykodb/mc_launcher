@@ -237,6 +237,9 @@ pub struct GuiApp {
     pub detail: Option<crate::core::instance::Instance>,
     pub detail_tab: DetailTab,
     pub detail_content: Option<ContentKind>,
+    /// 实例首页五个内容入口的条目数，缓存起来避免每帧 read_dir；1 秒失效。
+    pub detail_counts: Vec<(ContentKind, usize)>,
+    pub detail_counts_at: Option<std::time::Instant>,
     /// 模组页当前停在哪个页签；每次从实例首页进来都回到「已安装」。
     pub mods_tab: ModsTab,
     /// mod 文件 → （显示名, 版本），异步逐个补全；缺失时列表显示文件名。
@@ -424,6 +427,8 @@ impl GuiApp {
             detail: None,
             detail_tab: DetailTab::List,
             detail_content: None,
+            detail_counts: Vec::new(),
+            detail_counts_at: None,
             mods_tab: ModsTab::Installed,
             scan: None,
             content_filter: String::new(),
@@ -562,6 +567,43 @@ impl GuiApp {
         self.detail = None;
         self.detail_content = None;
         self.detail_error = None;
+    }
+
+    /// 重新统计实例首页各内容入口的条目数（一次 read_dir×5）。
+    pub fn refresh_detail_counts(&mut self) {
+        let Some(instance) = &self.detail else {
+            self.detail_counts.clear();
+            self.detail_counts_at = None;
+            return;
+        };
+        let dir = instance.dir(&self.paths);
+        self.detail_counts = ContentKind::ALL
+            .iter()
+            .map(|kind| {
+                (
+                    *kind,
+                    super::pages::instance::count_entries(&dir.join(kind.dir()), *kind),
+                )
+            })
+            .collect();
+        self.detail_counts_at = Some(std::time::Instant::now());
+    }
+
+    /// 每帧调用：实例首页的条目数 1 秒最多重算一次，别的页面清空。
+    pub fn tick_detail_counts(&mut self) {
+        if self.detail.is_none() {
+            if !self.detail_counts.is_empty() {
+                self.detail_counts.clear();
+                self.detail_counts_at = None;
+            }
+            return;
+        }
+        let stale = self
+            .detail_counts_at
+            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1));
+        if stale {
+            self.refresh_detail_counts();
+        }
     }
 
     /// 打开概览里的内容入口，读一下目录。
@@ -2933,6 +2975,7 @@ fn human_size(bytes: u64) -> String {
 
 impl eframe::App for GuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.tick_detail_counts();
         let ctx = ui.ctx().clone();
         if self.quit {
             // 退出前把防抖里还压着的设置写掉。

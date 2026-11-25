@@ -404,19 +404,23 @@ pub fn show(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
 
     match app.detail_tab {
-        DetailTab::List => section_list(app, ui, &instance),
+        DetailTab::List => section_list(app, ui),
         DetailTab::Settings => settings(app, ui, &instance),
     }
 }
 
 /// 实例首页：一张入口列表，各个内容分类在同一级。
-fn section_list(app: &mut GuiApp, ui: &mut egui::Ui, instance: &Instance) {
+fn section_list(app: &mut GuiApp, ui: &mut egui::Ui) {
     let palette = app.palette;
-    let dir = instance.dir(&app.paths);
     let mut open_content = None;
 
     for kind in ContentKind::ALL {
-        let count = count_entries(&dir.join(kind.dir()), kind);
+        let count = app
+            .detail_counts
+            .iter()
+            .find(|(cached, _)| *cached == kind)
+            .map(|(_, count)| *count)
+            .unwrap_or(0);
         let hint = if count == 0 {
             "空".to_owned()
         } else {
@@ -2470,7 +2474,7 @@ fn settings(app: &mut GuiApp, ui: &mut egui::Ui, _instance: &Instance) {
     }
 }
 
-fn count_entries(dir: &std::path::Path, kind: ContentKind) -> usize {
+pub(crate) fn count_entries(dir: &std::path::Path, kind: ContentKind) -> usize {
     let Ok(read) = std::fs::read_dir(dir) else {
         return 0;
     };
