@@ -182,8 +182,11 @@ impl Scan {
         dir: PathBuf,
         entries: Vec<Entry>,
     ) {
-        let existing: HashSet<String> =
-            self.entries.iter().map(|entry| entry.name.clone()).collect();
+        let existing: HashSet<String> = self
+            .entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
         let fresh: Vec<Entry> = entries
             .into_iter()
             .filter(|entry| !existing.contains(&entry.name))
@@ -244,8 +247,10 @@ fn absorb_batch(
             }
             match batch.icon_rx.try_recv() {
                 Ok((name, icon)) => {
-                    let color =
-                        egui::ColorImage::from_rgba_unmultiplied([icon.width, icon.height], &icon.rgba);
+                    let color = egui::ColorImage::from_rgba_unmultiplied(
+                        [icon.width, icon.height],
+                        &icon.rgba,
+                    );
                     let texture = ctx.load_texture(
                         format!("mod-icon-{name}"),
                         color,
@@ -294,8 +299,7 @@ pub fn read_entries(dir: &Path, kind: super::pages::instance::ContentKind) -> Ve
     // 注意：启停会改名，但批量操作成功后选择集合会清空，所以按文件名认不会丢选中。
     for entry in &mut entries {
         entry.key = entry.name.clone();
-        entry.enabled =
-            entry.is_dir || !entry.name.ends_with(crate::core::mods::DISABLED_SUFFIX);
+        entry.enabled = entry.is_dir || !entry.name.ends_with(crate::core::mods::DISABLED_SUFFIX);
     }
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
     entries
@@ -315,12 +319,7 @@ pub fn start(ctx: egui::Context, cache_dir: PathBuf, dir: PathBuf, entries: Vec<
 }
 
 /// 给一批文件起后台扫描线程，返回接收端。
-fn spawn_batch(
-    ctx: egui::Context,
-    cache_dir: PathBuf,
-    dir: PathBuf,
-    entries: Vec<Entry>,
-) -> Batch {
+fn spawn_batch(ctx: egui::Context, cache_dir: PathBuf, dir: PathBuf, entries: Vec<Entry>) -> Batch {
     let (meta_tx, meta_rx) = std::sync::mpsc::channel();
     let (source_tx, source_rx) = std::sync::mpsc::channel();
     let (icon_tx, icon_rx) = std::sync::mpsc::channel();

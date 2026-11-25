@@ -634,20 +634,17 @@ fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
                 }
                 let size = super::format_size(entry.size);
                 if let Some(identity) = source {
-                    let key =
-                        format!("{}:{}", identity.source, identity.project_id);
+                    let key = format!("{}:{}", identity.source, identity.project_id);
                     let installed = app.market_installed.get(&key);
                     links.push(RowPart {
                         text: platform_label(&identity.source).to_owned(),
-                        url: installed
-                            .and_then(|entry| entry.url.clone())
-                            .or_else(|| {
-                                crate::core::market::project_page_url(
-                                    &identity.source,
-                                    &identity.project_id,
-                                    None,
-                                )
-                            }),
+                        url: installed.and_then(|entry| entry.url.clone()).or_else(|| {
+                            crate::core::market::project_page_url(
+                                &identity.source,
+                                &identity.project_id,
+                                None,
+                            )
+                        }),
                     });
                     if let Some(linked) = app
                         .market_installed
@@ -726,7 +723,11 @@ fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
         .sum::<f32>()
         + gap * (ModsFilter::ALL.len() as f32 - 1.0);
     let enabled = rows.iter().filter(|row| row.enabled).count();
-    let counts = format!("{} 项 · 启用 {enabled} · 禁用 {}", rows.len(), rows.len() - enabled);
+    let counts = format!(
+        "{} 项 · 启用 {enabled} · 禁用 {}",
+        rows.len(),
+        rows.len() - enabled
+    );
     let right_width = measure(ui, &counts, small_font.clone())
         + gap
         + measure(ui, "刷新", small_font.clone())
@@ -741,12 +742,9 @@ fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
         egui::vec2(ui.available_width(), theme::CONTROL_HEIGHT_EMPHASIS),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            let search_width = (ui.available_width()
-                - chips_width
-                - right_width
-                - clear_width
-                - 3.0 * gap)
-                .max(160.0);
+            let search_width =
+                (ui.available_width() - chips_width - right_width - clear_width - 3.0 * gap)
+                    .max(160.0);
             ui.add_sized(
                 [search_width, theme::CONTROL_HEIGHT],
                 egui::TextEdit::singleline(&mut query).hint_text("搜索名称、id 或文件名"),
@@ -921,11 +919,8 @@ fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
                 } else {
                     palette.elevated
                 };
-                ui.painter().rect_filled(
-                    rect,
-                    egui::CornerRadius::same(theme::RADIUS_CARD),
-                    fill,
-                );
+                ui.painter()
+                    .rect_filled(rect, egui::CornerRadius::same(theme::RADIUS_CARD), fill);
                 ui.painter().rect_stroke(
                     rect,
                     egui::CornerRadius::same(theme::RADIUS_CARD),
@@ -1028,11 +1023,9 @@ fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
                 let available = (status_right - theme::SPACE_4) - text_left;
                 let title_font = egui::FontId::proportional(theme::FONT_BODY);
                 let title_text = ellipsize(ui, &row.title, title_font.clone(), available);
-                let title_galley = ui.painter().layout_no_wrap(
-                    title_text,
-                    title_font,
-                    title_color,
-                );
+                let title_galley = ui
+                    .painter()
+                    .layout_no_wrap(title_text, title_font, title_color);
                 ui.painter().galley(
                     egui::pos2(text_left, rect.center().y - 20.0),
                     title_galley,
@@ -1045,17 +1038,16 @@ fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
                     (mod_id_x, mod_id_width, row.mod_id.as_deref()),
                     (size_x, size_width, Some(row.size.as_str())),
                 ];
-                for (column_index, (column_x, column_max, text)) in columns.into_iter().enumerate() {
+                for (column_index, (column_x, column_max, text)) in columns.into_iter().enumerate()
+                {
                     let Some(text) = text else {
                         continue;
                     };
                     let shown = ellipsize(ui, text, subtitle_font.clone(), column_max);
                     let truncated = shown.len() != text.len();
-                    let galley = ui.painter().layout_no_wrap(
-                        shown,
-                        subtitle_font.clone(),
-                        palette.text_dim,
-                    );
+                    let galley =
+                        ui.painter()
+                            .layout_no_wrap(shown, subtitle_font.clone(), palette.text_dim);
                     if column_x + galley.size().x > status_right {
                         continue;
                     }
@@ -1063,8 +1055,7 @@ fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
                         egui::pos2(column_x, subtitle_top),
                         galley.size(),
                     );
-                    ui.painter()
-                        .galley(cell_rect.min, galley, palette.text_dim);
+                    ui.painter().galley(cell_rect.min, galley, palette.text_dim);
                     if truncated {
                         let cell = ui.interact(
                             cell_rect,
@@ -1132,8 +1123,7 @@ fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
                             }
                         }
                         None => {
-                            ui.painter()
-                                .galley(link_rect.min, galley, palette.text_dim);
+                            ui.painter().galley(link_rect.min, galley, palette.text_dim);
                         }
                     }
                     x = link_rect.right();
@@ -1194,9 +1184,7 @@ fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
     for (index, shift) in clicks {
         app.mods_anchor = Some(index);
         // 普通单击：清掉多选，只留这一项；Shift+单击的切换已经在按下的画选逻辑里做过。
-        if !shift
-            && let Some(row) = visible.get(index)
-        {
+        if !shift && let Some(row) = visible.get(index) {
             app.mods_selected.clear();
             app.mods_selected.insert(row.key.clone());
         }
@@ -1230,20 +1218,28 @@ fn filter_chip(ui: &mut egui::Ui, palette: &theme::Palette, text: &str, warn: bo
     );
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let (fill, text_color) = if warn {
-        (theme::blend(palette.elevated, palette.warn, 0.22), palette.warn)
+        (
+            theme::blend(palette.elevated, palette.warn, 0.22),
+            palette.warn,
+        )
     } else {
-        (theme::blend(palette.elevated, palette.accent, 0.16), palette.accent)
+        (
+            theme::blend(palette.elevated, palette.accent, 0.16),
+            palette.accent,
+        )
     };
     let painter = ui.painter();
     painter.rect_filled(rect, egui::CornerRadius::same(theme::RADIUS_CARD), fill);
     painter.galley(
-        egui::pos2(rect.left() + theme::SPACE_2, rect.center().y - galley.size().y / 2.0),
+        egui::pos2(
+            rect.left() + theme::SPACE_2,
+            rect.center().y - galley.size().y / 2.0,
+        ),
         galley,
         text_color,
     );
     response.clicked()
 }
-
 
 fn market_page(app: &mut GuiApp, ui: &mut egui::Ui, instance: &Instance) {
     let palette = app.palette;
@@ -1303,11 +1299,9 @@ fn market_page(app: &mut GuiApp, ui: &mut egui::Ui, instance: &Instance) {
             ui.set_min_height(theme::CONTROL_HEIGHT_EMPHASIS);
             let sort_width = 96.0;
             let filter_width = 56.0;
-            let search_width = (ui.available_width()
-                - sort_width
-                - filter_width
-                - 3.0 * theme::SPACE_2)
-                .max(160.0);
+            let search_width =
+                (ui.available_width() - sort_width - filter_width - 3.0 * theme::SPACE_2)
+                    .max(160.0);
             let response = ui.add_sized(
                 [search_width, theme::CONTROL_HEIGHT],
                 egui::TextEdit::singleline(&mut app.market.search)
@@ -1365,10 +1359,7 @@ fn market_page(app: &mut GuiApp, ui: &mut egui::Ui, instance: &Instance) {
         .game_version
         .clone()
         .unwrap_or_else(|| instance.version.clone());
-    let instance_loader = if matches!(
-        instance.loader,
-        crate::core::instance::LoaderKind::None
-    ) {
+    let instance_loader = if matches!(instance.loader, crate::core::instance::LoaderKind::None) {
         None
     } else {
         Some(instance.loader)
@@ -1484,200 +1475,180 @@ fn market_page(app: &mut GuiApp, ui: &mut egui::Ui, instance: &Instance) {
                         .show(ui, |ui| {
                             ui.set_width(width - 2.0 * margin);
                             ui.scope(|ui| {
-                                    filter_section(ui, palette, "版本");
-                                    let instance_version = instance.version.clone();
-                                    let effective = app
-                                        .market
-                                        .game_version
-                                        .clone()
-                                        .unwrap_or_else(|| instance_version.clone());
-                                    let mut chosen: Option<Option<String>> = None;
-                                    ui.horizontal(|ui| {
-                                        let field = ui.add(
-                                            egui::TextEdit::singleline(
-                                                &mut app.market.version_search,
-                                            )
+                                filter_section(ui, palette, "版本");
+                                let instance_version = instance.version.clone();
+                                let effective = app
+                                    .market
+                                    .game_version
+                                    .clone()
+                                    .unwrap_or_else(|| instance_version.clone());
+                                let mut chosen: Option<Option<String>> = None;
+                                ui.horizontal(|ui| {
+                                    let field = ui.add(
+                                        egui::TextEdit::singleline(&mut app.market.version_search)
                                             .hint_text(effective.clone())
                                             .desired_width(theme::CONTROL_HEIGHT * 5.0),
-                                        );
-                                        let submitted = field.lost_focus()
-                                            && ui.input(|input| {
-                                                input.key_pressed(egui::Key::Enter)
-                                            });
-                                        if submitted {
-                                            let typed =
-                                                app.market.version_search.trim().to_owned();
-                                            if typed.is_empty() || typed == instance_version {
-                                                chosen = Some(None);
-                                            } else if app
-                                                .market
-                                                .versions_ready
-                                                .as_ref()
-                                                .is_some_and(|versions| versions.contains(&typed))
-                                            {
-                                                chosen = Some(Some(typed));
-                                            } else {
-                                                app.notify(format!("没有找到版本 {typed}"));
-                                            }
-                                        }
-                                        let following = app.market.game_version.is_none();
-                                        if ui
-                                            .add_enabled(
-                                                !following,
-                                                egui::Button::new(
-                                                    egui::RichText::new("跟随实例")
-                                                        .size(theme::FONT_SMALL)
-                                                        .color(palette.text_dim),
-                                                )
-                                                .fill(egui::Color32::TRANSPARENT)
-                                                .stroke(egui::Stroke::NONE),
-                                            )
-                                            .clicked()
-                                        {
+                                    );
+                                    let submitted = field.lost_focus()
+                                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                                    if submitted {
+                                        let typed = app.market.version_search.trim().to_owned();
+                                        if typed.is_empty() || typed == instance_version {
                                             chosen = Some(None);
-                                        }
-                                    });
-                                    // 输了一半就开始列候选，点一条直接生效。
-                                    let query =
-                                        app.market.version_search.trim().to_ascii_lowercase();
-                                    if !query.is_empty() {
-                                        let versions = app
+                                        } else if app
                                             .market
                                             .versions_ready
-                                            .clone()
-                                            .unwrap_or_default();
-                                        let matches: Vec<String> = versions
-                                            .into_iter()
-                                            .filter(|version| {
-                                                version.to_ascii_lowercase().contains(&query)
-                                            })
-                                            .take(6)
-                                            .collect();
-                                        ui.horizontal_wrapped(|ui| {
-                                            if matches.is_empty() {
-                                                ui.label(
-                                                    egui::RichText::new("没有匹配的版本")
-                                                        .size(theme::FONT_SMALL)
-                                                        .color(palette.text_dim),
-                                                );
-                                            }
-                                            for version in matches {
-                                                let selected = effective == version;
-                                                if ui
-                                                    .selectable_label(selected, &version)
-                                                    .clicked()
-                                                {
-                                                    chosen = if version == instance_version {
-                                                        Some(None)
-                                                    } else {
-                                                        Some(Some(version.clone()))
-                                                    };
-                                                }
-                                            }
-                                        });
+                                            .as_ref()
+                                            .is_some_and(|versions| versions.contains(&typed))
+                                        {
+                                            chosen = Some(Some(typed));
+                                        } else {
+                                            app.notify(format!("没有找到版本 {typed}"));
+                                        }
                                     }
-                                    if let Some(choice) = chosen {
-                                        app.market.game_version = choice;
-                                        app.market.version_search.clear();
+                                    let following = app.market.game_version.is_none();
+                                    if ui
+                                        .add_enabled(
+                                            !following,
+                                            egui::Button::new(
+                                                egui::RichText::new("跟随实例")
+                                                    .size(theme::FONT_SMALL)
+                                                    .color(palette.text_dim),
+                                            )
+                                            .fill(egui::Color32::TRANSPARENT)
+                                            .stroke(egui::Stroke::NONE),
+                                        )
+                                        .clicked()
+                                    {
+                                        chosen = Some(None);
+                                    }
+                                });
+                                // 输了一半就开始列候选，点一条直接生效。
+                                let query = app.market.version_search.trim().to_ascii_lowercase();
+                                if !query.is_empty() {
+                                    let versions =
+                                        app.market.versions_ready.clone().unwrap_or_default();
+                                    let matches: Vec<String> = versions
+                                        .into_iter()
+                                        .filter(|version| {
+                                            version.to_ascii_lowercase().contains(&query)
+                                        })
+                                        .take(6)
+                                        .collect();
+                                    ui.horizontal_wrapped(|ui| {
+                                        if matches.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new("没有匹配的版本")
+                                                    .size(theme::FONT_SMALL)
+                                                    .color(palette.text_dim),
+                                            );
+                                        }
+                                        for version in matches {
+                                            let selected = effective == version;
+                                            if ui.selectable_label(selected, &version).clicked() {
+                                                chosen = if version == instance_version {
+                                                    Some(None)
+                                                } else {
+                                                    Some(Some(version.clone()))
+                                                };
+                                            }
+                                        }
+                                    });
+                                }
+                                if let Some(choice) = chosen {
+                                    app.market.game_version = choice;
+                                    app.market.version_search.clear();
+                                    app.reload_market();
+                                }
+
+                                filter_section(ui, palette, "加载器");
+                                ui.horizontal_wrapped(|ui| {
+                                    for loader in [
+                                        crate::core::instance::LoaderKind::Fabric,
+                                        crate::core::instance::LoaderKind::Forge,
+                                        crate::core::instance::LoaderKind::NeoForge,
+                                        crate::core::instance::LoaderKind::Quilt,
+                                    ] {
+                                        let selected = app.market.loader == Some(loader);
+                                        if components::chip(ui, palette, loader.label(), selected) {
+                                            app.market.loader = Some(loader);
+                                            app.reload_market();
+                                        }
+                                    }
+                                    let unlimited = app.market.loader.is_none();
+                                    if components::chip(ui, palette, "不限", unlimited) {
+                                        app.market.loader = None;
                                         app.reload_market();
                                     }
+                                });
 
-                                    filter_section(ui, palette, "加载器");
+                                filter_section(ui, palette, "类别");
+                                if categories_ready.is_empty() {
+                                    theme::hint(ui, palette, "分类加载中…");
+                                } else {
+                                    let single = app.market.platform
+                                        == crate::core::market::MarketPlatform::CurseForge;
                                     ui.horizontal_wrapped(|ui| {
-                                        for loader in [
-                                            crate::core::instance::LoaderKind::Fabric,
-                                            crate::core::instance::LoaderKind::Forge,
-                                            crate::core::instance::LoaderKind::NeoForge,
-                                            crate::core::instance::LoaderKind::Quilt,
-                                        ] {
-                                            let selected = app.market.loader == Some(loader);
+                                        for category in &categories_ready {
+                                            let selected =
+                                                app.market.categories.contains(&category.id);
                                             if components::chip(
                                                 ui,
                                                 palette,
-                                                loader.label(),
+                                                &category.label,
                                                 selected,
                                             ) {
-                                                app.market.loader = Some(loader);
+                                                if single {
+                                                    app.market.categories =
+                                                        vec![category.id.clone()];
+                                                } else if selected {
+                                                    app.market
+                                                        .categories
+                                                        .retain(|id| id != &category.id);
+                                                } else {
+                                                    app.market.categories.push(category.id.clone());
+                                                }
                                                 app.reload_market();
                                             }
                                         }
-                                        let unlimited = app.market.loader.is_none();
-                                        if components::chip(ui, palette, "不限", unlimited) {
-                                            app.market.loader = None;
+                                    });
+                                }
+
+                                filter_section(ui, palette, "运行环境");
+                                if app.market.platform
+                                    == crate::core::market::MarketPlatform::CurseForge
+                                {
+                                    theme::hint(ui, palette, "CurseForge 不支持这项筛选。");
+                                } else {
+                                    // 单选，点已选中的可以取消；两边都不选就是不筛运行环境。
+                                    ui.horizontal_wrapped(|ui| {
+                                        if components::chip(
+                                            ui,
+                                            palette,
+                                            "客户端",
+                                            app.market.client_side,
+                                        ) {
+                                            app.market.client_side = !app.market.client_side;
+                                            if app.market.client_side {
+                                                app.market.server_side = false;
+                                            }
+                                            app.reload_market();
+                                        }
+                                        if components::chip(
+                                            ui,
+                                            palette,
+                                            "服务端",
+                                            app.market.server_side,
+                                        ) {
+                                            app.market.server_side = !app.market.server_side;
+                                            if app.market.server_side {
+                                                app.market.client_side = false;
+                                            }
                                             app.reload_market();
                                         }
                                     });
-
-                                    filter_section(ui, palette, "类别");
-                                    if categories_ready.is_empty() {
-                                        theme::hint(ui, palette, "分类加载中…");
-                                    } else {
-                                        let single = app.market.platform
-                                            == crate::core::market::MarketPlatform::CurseForge;
-                                        ui.horizontal_wrapped(|ui| {
-                                            for category in &categories_ready {
-                                                let selected =
-                                                    app.market.categories.contains(&category.id);
-                                                if components::chip(
-                                                    ui,
-                                                    palette,
-                                                    &category.label,
-                                                    selected,
-                                                ) {
-                                                    if single {
-                                                        app.market.categories =
-                                                            vec![category.id.clone()];
-                                                    } else if selected {
-                                                        app.market
-                                                            .categories
-                                                            .retain(|id| id != &category.id);
-                                                    } else {
-                                                        app.market
-                                                            .categories
-                                                            .push(category.id.clone());
-                                                    }
-                                                    app.reload_market();
-                                                }
-                                            }
-                                        });
-                                    }
-
-                                    filter_section(ui, palette, "运行环境");
-                                    if app.market.platform
-                                        == crate::core::market::MarketPlatform::CurseForge
-                                    {
-                                        theme::hint(ui, palette, "CurseForge 不支持这项筛选。");
-                                    } else {
-                                        // 单选，点已选中的可以取消；两边都不选就是不筛运行环境。
-                                        ui.horizontal_wrapped(|ui| {
-                                            if components::chip(
-                                                ui,
-                                                palette,
-                                                "客户端",
-                                                app.market.client_side,
-                                            ) {
-                                                app.market.client_side = !app.market.client_side;
-                                                if app.market.client_side {
-                                                    app.market.server_side = false;
-                                                }
-                                                app.reload_market();
-                                            }
-                                            if components::chip(
-                                                ui,
-                                                palette,
-                                                "服务端",
-                                                app.market.server_side,
-                                            ) {
-                                                app.market.server_side = !app.market.server_side;
-                                                if app.market.server_side {
-                                                    app.market.client_side = false;
-                                                }
-                                                app.reload_market();
-                                            }
-                                        });
-                                    }
-
-                                });
+                                }
+                            });
                         });
                 });
 
@@ -1724,7 +1695,11 @@ fn market_page(app: &mut GuiApp, ui: &mut egui::Ui, instance: &Instance) {
                         app.reload_market();
                     }
                 } else {
-                    theme::hint(ui, palette, "没有找到匹配的模组，换个关键词或放宽筛选试试。");
+                    theme::hint(
+                        ui,
+                        palette,
+                        "没有找到匹配的模组，换个关键词或放宽筛选试试。",
+                    );
                 }
                 return;
             }
@@ -1788,12 +1763,12 @@ fn market_page(app: &mut GuiApp, ui: &mut egui::Ui, instance: &Instance) {
                             );
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let installed = app
-                                .market_installed
-                                .get(&crate::core::relations::project_key(
-                                    item.platform,
-                                    &item.project_id,
-                                ));
+                            let installed =
+                                app.market_installed
+                                    .get(&crate::core::relations::project_key(
+                                        item.platform,
+                                        &item.project_id,
+                                    ));
                             // 两个按钮同宽：「安装」和灰色的「已安装」按更长的那个对齐。
                             let button_width = ui.fonts_mut(|fonts| {
                                 fonts
@@ -1813,9 +1788,7 @@ fn market_page(app: &mut GuiApp, ui: &mut egui::Ui, instance: &Instance) {
                                 )
                                 .fill(palette.elevated)
                                 .stroke(egui::Stroke::new(1.0, palette.border))
-                                .corner_radius(egui::CornerRadius::same(
-                                    theme::RADIUS_BUTTON,
-                                ))
+                                .corner_radius(egui::CornerRadius::same(theme::RADIUS_BUTTON))
                                 .min_size(egui::vec2(button_width, theme::CONTROL_HEIGHT));
                                 ui.add_enabled(false, button).on_hover_text(format!(
                                     "已安装 {}（{}）",
@@ -1829,9 +1802,7 @@ fn market_page(app: &mut GuiApp, ui: &mut egui::Ui, instance: &Instance) {
                                 )
                                 .fill(palette.elevated)
                                 .stroke(egui::Stroke::new(1.0, palette.border))
-                                .corner_radius(egui::CornerRadius::same(
-                                    theme::RADIUS_BUTTON,
-                                ))
+                                .corner_radius(egui::CornerRadius::same(theme::RADIUS_BUTTON))
                                 .min_size(egui::vec2(button_width, theme::CONTROL_HEIGHT));
                                 if ui.add(button).clicked() {
                                     clicked_install = Some(index);
@@ -1840,7 +1811,9 @@ fn market_page(app: &mut GuiApp, ui: &mut egui::Ui, instance: &Instance) {
                         });
                     });
                 });
-                inner.response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                inner
+                    .response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
             }
 
             if let Some(item) = clicked_install.and_then(|index| items.get(index)) {
@@ -1849,13 +1822,16 @@ fn market_page(app: &mut GuiApp, ui: &mut egui::Ui, instance: &Instance) {
 
             if app.market.has_more {
                 ui.add_space(theme::SPACE_2);
-                let more = if app.market.loading { "加载中…" } else { "加载更多" };
+                let more = if app.market.loading {
+                    "加载中…"
+                } else {
+                    "加载更多"
+                };
                 if theme::secondary_button(ui, palette, more).clicked() && !app.market.loading {
                     app.load_more_market();
                 }
             }
         });
-
 }
 
 /// 下载量之类的数字缩写：1234 → 1.2K，1234567 → 1.2M。
@@ -1889,7 +1865,10 @@ fn tab_button(
             .x
     });
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(text_width + 2.0 * theme::SPACE_4, theme::CONTROL_HEIGHT_EMPHASIS),
+        egui::vec2(
+            text_width + 2.0 * theme::SPACE_4,
+            theme::CONTROL_HEIGHT_EMPHASIS,
+        ),
         egui::Sense::click(),
     );
     if ui.is_rect_visible(rect) {
