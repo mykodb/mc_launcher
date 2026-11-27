@@ -891,7 +891,14 @@ mod tests {
         create(&paths, "bravo", "26.3", options.clone()).unwrap();
         create(&paths, "charlie", "26.3", options).unwrap();
 
-        // 刚建出来的三个实例 created 相同（秒级），按名字兜底。
+        // 把三个实例的 created 显式设成同一个值，避免依赖真实时钟「碰巧同秒」：
+        // 秒级时间戳下连续创建很可能跨秒，那样排序会按 created 倒序而不是名字兜底。
+        for name in ["alpha", "bravo", "charlie"] {
+            let mut instance = find(&paths, name).unwrap();
+            instance.created = 1000;
+            instance.save(&instance_dir(&paths, name)).unwrap();
+        }
+        // created 全相同、都未玩过 → 按名字兜底。
         let names: Vec<_> = list(&paths)
             .unwrap()
             .into_iter()
