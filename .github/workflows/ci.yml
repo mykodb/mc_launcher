@@ -17,12 +17,13 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: 系统依赖（eframe/egui 的 X11/Wayland 与 OpenGL）
+      - name: 系统依赖（eframe/egui 的 X11/Wayland 与 OpenGL；ksni 托盘还需要 dbus）
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libx11-dev libxcb1-dev libxi-dev libgl1-mesa-dev \
-            libwayland-dev libxrandr-dev libxcursor-dev libxinerama-dev
+            libwayland-dev libxrandr-dev libxcursor-dev libxinerama-dev \
+            libdbus-1-dev pkg-config
       - name: 格式
         run: cargo fmt --all -- --check
       - name: Clippy
