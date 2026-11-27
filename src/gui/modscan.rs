@@ -30,8 +30,10 @@ pub struct Entry {
     pub size: u64,
 }
 
-/// jar 内的元数据：(mod id, 名称, 版本)。
-pub type Meta = (String, String, String);
+/// jar 内的元数据：(mod id, 主名称, 版本, 英文原名)。
+///
+/// 主名称优先用中文名；有中文名时英文原名单独带出来，界面用灰色小字显示。
+pub type Meta = (String, String, String, Option<String>);
 
 /// 元数据缓存：`文件名|大小|mtime → (id, 名称, 版本, 中文名)`。
 type CachedMeta = (String, String, String, Option<String>);
@@ -501,10 +503,12 @@ fn scan_slice(
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         let key = jar_key(&path);
+        // 元数据解析规则变了就换一代，旧缓存不再复用（只影响 meta，不影响图标缓存）。
+        let meta_key = key.as_ref().map(|key| format!("v2|{key}"));
         let icon_key = icon_key(&path, &name);
         let mut icon = identify::load_icon(cache_dir, &icon_key);
         let want_icon = icon.is_none();
-        let cached = key.as_ref().and_then(|key| snapshot.get(key)).cloned();
+        let cached = meta_key.as_ref().and_then(|key| snapshot.get(key)).cloned();
         let entry = match cached {
             Some(entry) => {
                 // 元数据有缓存、图标却丢了（比如清了图标目录）：只补图标。
@@ -527,7 +531,7 @@ fn scan_slice(
                     info.version.clone(),
                     info.chinese.clone(),
                 );
-                if let Some(key) = &key {
+                if let Some(key) = &meta_key {
                     learned.push((key.clone(), entry.clone()));
                 }
                 entry
@@ -540,14 +544,12 @@ fn scan_slice(
         let meta = if id.is_empty() && stored_name.is_empty() {
             None
         } else {
-            // 有中文名就写成「中文 | 原文」，两边的叫法都留一份，搜索也都能命中。
-            let title = match zh {
-                Some(zh) if !zh.is_empty() && zh != stored_name => {
-                    format!("{zh} | {stored_name}")
-                }
-                _ => stored_name.clone(),
+            // 主名称优先中文；有中文时把英文原名单独带上，搜索两边的叫法都能命中。
+            let (name, english) = match zh {
+                Some(zh) if !zh.is_empty() && zh != stored_name => (zh, Some(stored_name.clone())),
+                _ => (stored_name.clone(), None),
             };
-            Some((id.clone(), title, version))
+            Some((id.clone(), name, version, english))
         };
         if meta_tx.send((name.clone(), meta)).is_err() {
             return (pairs, learned, shown);

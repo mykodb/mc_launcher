@@ -135,8 +135,12 @@ pub(super) fn content_list(
         if name.to_lowercase().contains(&needle) {
             return true;
         }
-        if let Some((id, title, _)) = scan.meta.get(name)
-            && (id.to_lowercase().contains(&needle) || title.to_lowercase().contains(&needle))
+        if let Some((id, title, _, english)) = scan.meta.get(name)
+            && (id.to_lowercase().contains(&needle)
+                || title.to_lowercase().contains(&needle)
+                || english
+                    .as_deref()
+                    .is_some_and(|e| e.to_lowercase().contains(&needle)))
         {
             return true;
         }
@@ -179,7 +183,7 @@ pub(super) fn content_card(
     ui: &mut egui::Ui,
     palette: &theme::Palette,
     entry: &crate::gui::modscan::Entry,
-    meta: Option<&(String, String, String)>,
+    meta: Option<&(String, String, String, Option<String>)>,
     source: Option<&crate::core::identify::Identity>,
     icon: Option<&egui::TextureHandle>,
     width: f32,
@@ -232,7 +236,7 @@ pub(super) fn content_card(
     }
     left += ICON + theme::SPACE_2;
     let title = meta
-        .map(|(_, name, _)| name.as_str())
+        .map(|(_, name, _, _)| name.as_str())
         .unwrap_or(&entry.name);
     ui.painter().text(
         egui::pos2(left, top),
@@ -255,12 +259,12 @@ pub(super) fn content_card(
     );
 
     let version = match meta {
-        Some((_, _, version)) if version.contains("${") => String::new(),
-        Some((_, _, version)) => version.clone(),
+        Some((_, _, version, _)) if version.contains("${") => String::new(),
+        Some((_, _, version, _)) => version.clone(),
         None => String::new(),
     };
     let mut parts: Vec<String> = Vec::new();
-    if let Some((id, _, _)) = meta {
+    if let Some((id, _, _, _)) = meta {
         parts.push(version.clone());
         parts.push(id.clone());
         parts.push(entry.name.clone());

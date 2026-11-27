@@ -623,6 +623,118 @@ async fn worker(
                     });
                 });
             }
+            Command::ModUpdate {
+                request,
+                instance_dir,
+                mods_dir,
+                tmp_dir,
+                items,
+            } => {
+                let emitter = emitter.clone();
+                let paths = paths.clone();
+                tokio::spawn(async move {
+                    let instance = instance_dir
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "unknown".to_owned());
+                    let total = items.len();
+                    let _guard = match lock::acquire(&paths, &format!("mods {instance}")).await {
+                        Ok(guard) => guard,
+                        Err(err) => {
+                            for job in items {
+                                emitter.send(Event::ModUpdateItem {
+                                    request,
+                                    key: job.key,
+                                    ok: false,
+                                    message: err.to_string(),
+                                });
+                            }
+                            emitter.send(Event::ModUpdatesFinished {
+                                request,
+                                done: 0,
+                                failed: total,
+                            });
+                            return;
+                        }
+                    };
+                    let (mut done, mut failed) = (0usize, 0usize);
+                    for job in items {
+                        let key = job.key.clone();
+                        match crate::core::market::update_one(
+                            &job,
+                            &mods_dir,
+                            &instance_dir,
+                            &tmp_dir,
+                        )
+                        .await
+                        {
+                            Ok((file_name, _sha1)) => {
+                                done += 1;
+                                emitter.send(Event::ModUpdateItem {
+                                    request,
+                                    key,
+                                    ok: true,
+                                    message: file_name,
+                                });
+                            }
+                            Err(err) => {
+                                failed += 1;
+                                emitter.send(Event::ModUpdateItem {
+                                    request,
+                                    key,
+                                    ok: false,
+                                    message: format!("{err:#}"),
+                                });
+                            }
+                        }
+                    }
+                    emitter.send(Event::ModUpdatesFinished {
+                        request,
+                        done,
+                        failed,
+                    });
+                });
+            }
+            Command::CheckModUpdates {
+                request,
+                items,
+                game_version,
+                loader,
+            } => {
+                let emitter = emitter.clone();
+                tokio::spawn(async move {
+                    use futures_util::StreamExt;
+                    let mut stream = futures_util::stream::iter(items.into_iter().map(|item| {
+                        let game_version = game_version.clone();
+                        async move {
+                            let key = item.key.clone();
+                            let outcome =
+                                crate::core::market::check_update_one(item, &game_version, loader)
+                                    .await;
+                            (key, outcome)
+                        }
+                    }))
+                    .buffer_unordered(4);
+                    let mut failed = 0usize;
+                    while let Some((key, outcome)) = stream.next().await {
+                        match outcome {
+                            Ok(Some(update)) => {
+                                emitter.send(Event::ModUpdateFound { request, update });
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                failed += 1;
+                                emitter.send(Event::ModCheckFailed {
+                                    request,
+                                    key,
+                                    message: format!("{err:#}"),
+                                });
+                            }
+                        }
+                    }
+                    emitter.send(Event::ModCheckFinished { request, failed });
+                });
+            }
             Command::MarketProjectVersions {
                 request,
                 platform,

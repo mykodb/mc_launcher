@@ -137,6 +137,23 @@ impl ModsFilter {
     }
 }
 
+/// 一组重复的模组：同一 mod id 有多份文件（jar / jar.disabled / 不同版本）。
+#[derive(Clone)]
+pub struct DuplicateGroup {
+    pub title: String,
+    pub mod_id: String,
+    pub members: Vec<DuplicateMember>,
+}
+
+/// 重复组里的一个文件。
+#[derive(Clone)]
+pub struct DuplicateMember {
+    pub key: String,
+    pub file_name: String,
+    pub version: Option<String>,
+    pub enabled: bool,
+}
+
 /// 内存的三种模式。
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum MemoryMode {

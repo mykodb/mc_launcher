@@ -8,6 +8,110 @@ impl GuiApp {
         Some(instance.dir(&self.paths).join(ContentKind::Mods.dir()))
     }
 
+    /// 「检查更新」：把 relations 里记了来源的模组打包发给后台批量查。
+    /// 只查有项目 id 的记录；同一个项目只发一条（按文件名去重）。
+    pub fn request_mod_updates(&mut self) {
+        if self.mods_updates_loading {
+            return;
+        }
+        let Some(instance) = &self.detail else {
+            return;
+        };
+        let game_version = instance.version.clone();
+        let loader = Some(instance.loader)
+            .filter(|loader| *loader != crate::core::instance::LoaderKind::None);
+        let Some(scan) = self.scan.as_ref() else {
+            return;
+        };
+
+        let mut by_file: std::collections::HashMap<&str, &crate::core::relations::RelationEntry> =
+            std::collections::HashMap::new();
+        for entry in self.market_installed.values() {
+            by_file.insert(entry.file_name.as_str(), entry);
+        }
+
+        let mut items = Vec::new();
+        for row in &scan.entries {
+            if row.is_dir {
+                continue;
+            }
+            let base = row
+                .name
+                .strip_suffix(crate::core::mods::DISABLED_SUFFIX)
+                .unwrap_or(&row.name);
+            let Some(entry) = by_file.get(base) else {
+                continue;
+            };
+            let Some(platform) = crate::core::market::MarketPlatform::parse(&entry.platform) else {
+                continue;
+            };
+            if entry.project_id.is_empty() {
+                continue;
+            }
+            items.push(crate::core::market::UpdateItem {
+                key: row.name.clone(),
+                platform,
+                project_id: entry.project_id.clone(),
+                version_id: Some(entry.version_id.clone()).filter(|id| !id.is_empty()),
+                version_name: Some(entry.version_name.clone()).filter(|name| !name.is_empty()),
+                sha1: Some(entry.sha1.clone()).filter(|sha1| !sha1.is_empty()),
+            });
+        }
+
+        if items.is_empty() {
+            self.notify("没有可检查来源的模组");
+            return;
+        }
+        self.mods_updates_request = self.mods_updates_request.wrapping_add(1);
+        self.mods_updates_loading = true;
+        self.bridge.send(Command::CheckModUpdates {
+            request: self.mods_updates_request,
+            items,
+            game_version,
+            loader,
+        });
+    }
+
+    /// 弹窗里点了「更新」：把勾选的模组打包成一批交给后台逐条执行。
+    pub fn start_mod_updates(&mut self) {
+        if self.mods_updates_running {
+            return;
+        }
+        let Some(mods_dir) = self.mods_dir() else {
+            return;
+        };
+        let Some(instance) = &self.detail else {
+            return;
+        };
+        let instance_dir = instance.dir(&self.paths);
+        let tmp_dir = instance_dir.join(".mc_launcher").join("tmp");
+        let items: Vec<crate::core::market::UpdateJob> = self
+            .mods_updates
+            .iter()
+            .filter(|(key, _)| self.mods_updates_checked.contains(*key))
+            .map(|(key, update)| crate::core::market::UpdateJob {
+                key: key.clone(),
+                update: update.clone(),
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        self.mods_update_request = self.mods_update_request.wrapping_add(1);
+        self.mods_updates_running = true;
+        for key in &self.mods_updates_checked {
+            self.mods_updates_status
+                .insert(key.clone(), "等待更新…".to_owned());
+        }
+        self.bridge.send(Command::ModUpdate {
+            request: self.mods_update_request,
+            instance_dir,
+            mods_dir,
+            tmp_dir,
+            items,
+        });
+    }
+
     /// 重读 `mods/`：只把变了的东西应用上去，不整体重建扫描。外加固态改名（.disabled）
     /// 会认成同一份文件的改名，元数据/图标跟着迁过去，列表不会闪。
     pub fn rescan_mods(&mut self) {
@@ -212,10 +316,15 @@ impl GuiApp {
 
     /// 确认后真的删：后台逐个删，回 `ModsChanged`。
     pub fn delete_selected_mods(&mut self) {
-        if self.mods_selected.is_empty() {
+        let keys: Vec<String> = self.mods_selected.iter().cloned().collect();
+        self.delete_mods(keys);
+    }
+
+    /// 删除指定的模组文件（重复组清理用）。
+    pub fn delete_mods(&mut self, keys: Vec<String>) {
+        if keys.is_empty() {
             return;
         }
-        let keys: Vec<String> = self.mods_selected.iter().cloned().collect();
         let (Some(instance), Some(dir)) = (self.detail.as_ref(), self.mods_dir()) else {
             return;
         };

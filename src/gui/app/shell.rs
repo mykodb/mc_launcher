@@ -163,6 +163,24 @@ impl GuiApp {
         }
     }
 
+    /// 已安装模组页在底部状态栏显示的数量统计（项目 / 启用 / 禁用）。
+    fn mods_counts(&self) -> Option<String> {
+        if self.detail_content != Some(pages::instance::ContentKind::Mods)
+            || self.mods_tab != pages::instance::ModsTab::Installed
+        {
+            return None;
+        }
+        self.scan.as_ref().map(|scan| {
+            let total = scan.entries.iter().filter(|entry| !entry.is_dir).count();
+            let enabled = scan
+                .entries
+                .iter()
+                .filter(|entry| !entry.is_dir && entry.enabled)
+                .count();
+            format!("{total} 项 · 启用 {enabled} · 禁用 {}", total - enabled)
+        })
+    }
+
     pub(super) fn draw_status_bar(&mut self, ui: &mut egui::Ui) {
         let palette = self.palette;
         egui::Panel::bottom("status")
@@ -193,6 +211,20 @@ impl GuiApp {
                             egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
                                 .size(theme::FONT_SMALL)
                                 .color(palette.text_disabled),
+                        );
+                    }
+                    if let Some(counts) = self.mods_counts() {
+                        ui.add_space(theme::SPACE_2);
+                        ui.label(
+                            egui::RichText::new("·")
+                                .size(theme::FONT_SMALL)
+                                .color(palette.text_disabled),
+                        );
+                        ui.add_space(theme::SPACE_2);
+                        ui.label(
+                            egui::RichText::new(counts)
+                                .size(theme::FONT_SMALL)
+                                .color(palette.text_dim),
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -262,6 +294,8 @@ impl GuiApp {
                 self.close_login();
             } else if self.modpack.is_some() {
                 self.modpack = None;
+            } else if self.mods_duplicates_open {
+                self.mods_duplicates_open = false;
             } else if self.confirm_mods_delete {
                 self.confirm_mods_delete = false;
             } else if !self.mods_selected.is_empty() {

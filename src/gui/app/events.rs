@@ -195,6 +195,75 @@ impl GuiApp {
                         self.notify(format!("安装失败：{message}"));
                     }
                 }
+                Event::ModUpdateFound { request, update } => {
+                    if request != self.mods_updates_request {
+                        continue;
+                    }
+                    self.mods_updates_checked.insert(update.key.clone());
+                    self.mods_updates.insert(update.key.clone(), update);
+                }
+                Event::ModCheckFailed {
+                    request,
+                    key,
+                    message,
+                } => {
+                    if request != self.mods_updates_request {
+                        continue;
+                    }
+                    self.mods_updates_status
+                        .insert(key, format!("检查失败：{message}"));
+                }
+                Event::ModCheckFinished { request, failed } => {
+                    if request != self.mods_updates_request {
+                        continue;
+                    }
+                    self.mods_updates_loading = false;
+                    let found = self.mods_updates.len();
+                    if found == 0 {
+                        self.notify(if failed > 0 {
+                            format!("检查更新失败（{failed} 个）")
+                        } else {
+                            "已是最新版本".to_owned()
+                        });
+                    } else {
+                        self.notify(format!("{found} 个模组可更新"));
+                    }
+                }
+                Event::ModUpdateItem {
+                    request,
+                    key,
+                    ok,
+                    message,
+                } => {
+                    if request != self.mods_update_request {
+                        continue;
+                    }
+                    self.mods_updates_status.insert(
+                        key.clone(),
+                        if ok {
+                            format!("完成：{message}")
+                        } else {
+                            format!("失败：{message}")
+                        },
+                    );
+                    if ok {
+                        self.mods_updates.remove(&key);
+                        self.mods_updates_checked.remove(&key);
+                    }
+                }
+                Event::ModUpdatesFinished {
+                    request,
+                    done,
+                    failed,
+                } => {
+                    if request != self.mods_update_request {
+                        continue;
+                    }
+                    self.mods_updates_running = false;
+                    // 文件已经换了，重扫一遍让列表和图标跟着更新。
+                    self.rescan_mods();
+                    self.notify(format!("更新完成：成功 {done} / 失败 {failed}"));
+                }
                 Event::MarketVersionsFailed { request, message } => {
                     if let Some(install) = &mut self.market_install
                         && install.request == request

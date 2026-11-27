@@ -263,6 +263,28 @@ pub struct GuiApp {
     pub mods_paint: Option<ModsPaint>,
     /// 「删除模组」确认弹窗开着没有。
     pub confirm_mods_delete: bool,
+    /// 已安装模组的重复组（同一 mod id 多份文件），打开重复检查弹窗时用。
+    pub mods_duplicates: Vec<super::pages::instance::DuplicateGroup>,
+    /// 「重复检查」弹窗开着没有。
+    pub mods_duplicates_open: bool,
+    /// 重复组里每组选择保留的文件名（键是 mod id），其余会被禁用或删除。
+    pub mods_duplicates_keep: std::collections::HashMap<String, String>,
+    /// 「检查更新」的结果：文件名（含 `.disabled`）→ 可更新信息。
+    pub mods_updates: std::collections::HashMap<String, crate::core::market::ModUpdate>,
+    /// 「检查更新」是否在跑。
+    pub mods_updates_loading: bool,
+    /// 「检查更新」的请求编号，晚到的结果对不上就丢掉。
+    pub mods_updates_request: u64,
+    /// 「可更新的模组」弹窗开着没有。
+    pub mods_updates_open: bool,
+    /// 弹窗里勾选要更新的模组（键是文件名）。
+    pub mods_updates_checked: HashSet<String>,
+    /// 每条更新的进度/结果文案。
+    pub mods_updates_status: std::collections::HashMap<String, String>,
+    /// 更新任务在跑。
+    pub mods_updates_running: bool,
+    /// 更新任务的请求编号。
+    pub mods_update_request: u64,
     /// 下载页（市场）的查询与结果。
     pub market: MarketState,
     /// 市场卡片图标：缓存键 → 纹理。
@@ -443,6 +465,17 @@ impl GuiApp {
             mods_anchor: None,
             mods_paint: None,
             confirm_mods_delete: false,
+            mods_duplicates: Vec::new(),
+            mods_duplicates_open: false,
+            mods_duplicates_keep: std::collections::HashMap::new(),
+            mods_updates: std::collections::HashMap::new(),
+            mods_updates_loading: false,
+            mods_updates_request: 0,
+            mods_updates_open: false,
+            mods_updates_checked: HashSet::new(),
+            mods_updates_status: std::collections::HashMap::new(),
+            mods_updates_running: false,
+            mods_update_request: 0,
             market: MarketState::default(),
             market_icons: std::collections::HashMap::new(),
             market_icons_pending: HashSet::new(),
@@ -627,6 +660,11 @@ impl GuiApp {
             self.mods_anchor = None;
             self.mods_paint = None;
             self.confirm_mods_delete = false;
+            self.mods_updates.clear();
+            self.mods_updates_loading = false;
+            self.mods_updates_open = false;
+            self.mods_updates_checked.clear();
+            self.mods_updates_status.clear();
             self.market = MarketState::default();
             self.relations_backfill_sent.clear();
             self.relations_cross_sent = false;
@@ -1351,6 +1389,8 @@ impl eframe::App for GuiApp {
         self.draw_modpack_dialog(&ctx);
         self.draw_delete_dialog(&ctx);
         self.draw_mods_delete_dialog(&ctx);
+        self.draw_mods_duplicates_dialog(&ctx);
+        self.draw_mods_updates_dialog(&ctx);
         self.draw_market_install_dialog(&ctx);
 
         let palette = self.palette;

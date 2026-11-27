@@ -197,6 +197,21 @@ pub enum Command {
         project_id: String,
         title: String,
     },
+    /// 执行一批更新：逐条备份旧文件、下载新版本、更新关系记录。
+    ModUpdate {
+        request: u64,
+        instance_dir: PathBuf,
+        mods_dir: PathBuf,
+        tmp_dir: PathBuf,
+        items: Vec<crate::core::market::UpdateJob>,
+    },
+    /// 批量检查已安装模组的更新（只查 relations.json 里有来源记录的）。
+    CheckModUpdates {
+        request: u64,
+        items: Vec<crate::core::market::UpdateItem>,
+        game_version: String,
+        loader: Option<LoaderKind>,
+    },
     /// 查一个已安装项目的详情页地址（CurseForge 需要先把数字 id 换成 slug）。
     MarketProjectUrl {
         request: u64,
@@ -317,6 +332,32 @@ pub enum Event {
         key: String,
         url: Option<String>,
     },
+    /// 一条更新任务的结果；`ok` 为假时 `message` 是失败原因。
+    ModUpdateItem {
+        request: u64,
+        key: String,
+        ok: bool,
+        message: String,
+    },
+    /// 一批更新跑完了（逐条继续，不中途整体失败）。
+    ModUpdatesFinished {
+        request: u64,
+        done: usize,
+        failed: usize,
+    },
+    /// 「检查更新」查到一个可更新的模组（边查边发）。
+    ModUpdateFound {
+        request: u64,
+        update: crate::core::market::ModUpdate,
+    },
+    /// 某个模组检查更新失败（不影响其它）。
+    ModCheckFailed {
+        request: u64,
+        key: String,
+        message: String,
+    },
+    /// 「检查更新」跑完了。
+    ModCheckFinished { request: u64, failed: usize },
     /// 模组文件操作做完了；界面收到后重扫 `mods/`。
     ModsChanged {
         /// 「启用」/「禁用」/「删除」/「安装」。

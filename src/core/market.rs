@@ -15,7 +15,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::core::download::hex_lower;
 use crate::core::instance::LoaderKind;
-use crate::core::paths::safe_file_name;
+use crate::core::paths::{safe_component, safe_file_name};
 
 /// CurseForge 那套接口的根地址（MCIM 镜像，不需要 key）。
 const CURSEFORGE_BASE: &str = "https://mod.mcimirror.top/curseforge";
@@ -48,6 +48,15 @@ impl MarketPlatform {
         match self {
             Self::Modrinth => "Modrinth",
             Self::CurseForge => "CurseForge",
+        }
+    }
+
+    /// 从 `relations.json` 里记的 `platform` 字符串还原来源。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "modrinth" => Some(Self::Modrinth),
+            "curseforge" => Some(Self::CurseForge),
+            _ => None,
         }
     }
 
@@ -1142,6 +1151,208 @@ pub async fn cross_link(
             Ok(None)
         }
     }
+}
+
+/// 「检查更新」用的一条已安装记录。
+#[derive(Debug, Clone)]
+pub struct UpdateItem {
+    /// 列表行的稳定键（文件名，可能带 `.disabled`）。
+    pub key: String,
+    pub platform: MarketPlatform,
+    pub project_id: String,
+    /// relations.json 里记的版本 id / 版本名 / sha1，用来判断是否有新版本。
+    pub version_id: Option<String>,
+    pub version_name: Option<String>,
+    pub sha1: Option<String>,
+}
+
+/// 一条可更新的模组。
+#[derive(Debug, Clone)]
+pub struct ModUpdate {
+    /// 列表行的稳定键（文件名，可能带 `.disabled`）。
+    pub key: String,
+    pub platform: MarketPlatform,
+    pub project_id: String,
+    pub current_version: Option<String>,
+    pub latest: MarketVersion,
+}
+
+/// 一条待执行的更新任务。
+#[derive(Debug, Clone)]
+pub struct UpdateJob {
+    /// 旧的列表键：文件名（可能带 `.disabled`）。
+    pub key: String,
+    pub update: ModUpdate,
+}
+
+/// 更新一份已安装的模组：备份旧文件 → 下载新版本 → 落盘 → 更新关系记录。
+///
+/// `key` 是旧文件名（可能带 `.disabled`）；原来禁用的，更新完仍然保持禁用。
+/// 返回（新文件名，sha1）。
+pub async fn update_one(
+    job: &UpdateJob,
+    mods_dir: &Path,
+    instance_dir: &Path,
+    tmp_dir: &Path,
+) -> Result<(String, String)> {
+    let update = &job.update;
+    let old_path = mods_dir.join(safe_file_name(&job.key)?);
+    let disabled = job.key.ends_with(crate::core::mods::DISABLED_SUFFIX);
+    let old_base = job
+        .key
+        .strip_suffix(crate::core::mods::DISABLED_SUFFIX)
+        .unwrap_or(&job.key)
+        .to_owned();
+
+    // 新文件名已存在时，可能就是要替掉的那份文件（同版本重打包），允许覆盖到备份之后。
+    let new_file = safe_file_name(&update.latest.file_name)?;
+    let target = mods_dir.join(&new_file);
+    if target.exists() && target != old_path {
+        bail!("同名文件已存在，不能覆盖：{}", new_file);
+    }
+
+    // 1. 旧文件先挪进备份目录（留底，不提供回退界面）。
+    //    `backup` 记下来：之后下载/改名任何一步失败，都要把它 rename 回 `mods/` 原位置，
+    //    不能让用户模组因为一次失败的更新悄悄「消失」。
+    let mut backup: Option<PathBuf> = None;
+    if old_path.exists() {
+        let backup_dir = instance_dir
+            .join(".mc_launcher")
+            .join("mods_backup")
+            .join(safe_component(&update.project_id)?);
+        std::fs::create_dir_all(&backup_dir)
+            .with_context(|| format!("创建备份目录失败：{}", backup_dir.display()))?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
+        let backup_name = format!("{stamp}-{old_base}");
+        let backup_path = backup_dir.join(safe_file_name(&backup_name)?);
+        std::fs::rename(&old_path, &backup_path)
+            .with_context(|| format!("备份旧文件失败：{}", old_path.display()))?;
+        let meta = serde_json::json!({
+            "file_name": job.key,
+            "project_id": update.project_id,
+            "platform": crate::core::relations::platform_key(update.platform),
+            "version": update.current_version,
+            "backup": backup_path.file_name().map(|name| name.to_string_lossy().into_owned()),
+            "at": stamp,
+        });
+        let _ = std::fs::write(
+            backup_path.with_extension("json"),
+            serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+        );
+        backup = Some(backup_path);
+    }
+
+    // 2. 下载新版本（内部有 tmp → sha1 → rename 的完整校验）。
+    //    失败要把旧文件从备份挪回来，避免模组从列表里消失。
+    let (installed, sha1) = match install_version(&update.latest, mods_dir, tmp_dir).await {
+        Ok(result) => result,
+        Err(err) => {
+            if let Some(backup_path) = &backup {
+                restore_backup(backup_path, &old_path);
+            }
+            return Err(err);
+        }
+    };
+    let installed_name = installed
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    // 3. 原来禁用的，更新后保持禁用。
+    if disabled {
+        let disabled_path = mods_dir.join(format!(
+            "{installed_name}{}",
+            crate::core::mods::DISABLED_SUFFIX
+        ));
+        // 改名失败同样回滚：删掉刚下载的成品，把备份挪回原位置，保持更新前状态。
+        if let Err(err) = std::fs::rename(&installed, &disabled_path) {
+            let message = format!("改名失败：{}", disabled_path.display());
+            let _ = std::fs::remove_file(&installed);
+            if let Some(backup_path) = &backup {
+                restore_backup(backup_path, &old_path);
+            }
+            return Err(anyhow::anyhow!("{message}: {err}"));
+        }
+    }
+    let final_name = if disabled {
+        format!("{installed_name}{}", crate::core::mods::DISABLED_SUFFIX)
+    } else {
+        installed_name
+    };
+
+    // 4. 更新关系记录：文件真的落地之后才写。
+    let mut relations = crate::core::relations::Relations::load(instance_dir);
+    relations.record(crate::core::relations::RelationEntry {
+        platform: crate::core::relations::platform_key(update.platform).to_owned(),
+        project_id: update.project_id.clone(),
+        version_id: update.latest.id.clone(),
+        version_name: update.latest.name.clone(),
+        title: update
+            .current_version
+            .clone()
+            .unwrap_or_else(|| update.latest.name.clone()),
+        file_name: final_name.clone(),
+        sha1: sha1.clone(),
+        dependencies: Vec::new(),
+        cross: None,
+        cross_checked: false,
+        url: None,
+    });
+    let _ = relations.save(instance_dir);
+    Ok((final_name, sha1))
+}
+
+/// 更新失败时把备份目录里的旧文件挪回 `mods/` 原位置，保持更新前状态。
+///
+/// 恢复过程本身也尽量别破坏模型：如果原位置已被别的文件占住，就把当前这份留在备份目录，
+/// 并把原因记进日志（不往上抛，主错误已经更值得用户看到）。
+fn restore_backup(backup_path: &Path, old_path: &Path) {
+    match std::fs::rename(backup_path, old_path) {
+        Ok(()) => {}
+        Err(err) => {
+            tracing::error!(
+                "更新失败回滚也失败：无法把 {} 挪回 {}：{err}",
+                backup_path.display(),
+                old_path.display()
+            );
+        }
+    }
+}
+
+/// 检查一个项目的更新：拉候选版本，只认正式版，取发布日期最新的一条。
+///
+/// 返回 `None` 表示已是最新（或该项目没有可用的正式版）。
+pub async fn check_update_one(
+    item: UpdateItem,
+    game_version: &str,
+    loader: Option<LoaderKind>,
+) -> Result<Option<ModUpdate>> {
+    let versions = project_versions(item.platform, &item.project_id, game_version, loader).await?;
+    let latest = versions
+        .into_iter()
+        .filter(|version| version.kind == "release")
+        .max_by(|a, b| a.published.cmp(&b.published));
+    let Some(latest) = latest else {
+        return Ok(None);
+    };
+    let same_version = item.version_id.as_deref() == Some(latest.id.as_str());
+    let same_file = item
+        .sha1
+        .as_deref()
+        .is_some_and(|sha1| latest.sha1.as_deref() == Some(sha1));
+    if same_version || same_file {
+        return Ok(None);
+    }
+    Ok(Some(ModUpdate {
+        key: item.key,
+        platform: item.platform,
+        project_id: item.project_id,
+        current_version: item.version_name,
+        latest,
+    }))
 }
 
 #[cfg(test)]

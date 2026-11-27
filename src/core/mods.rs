@@ -173,11 +173,12 @@ impl ModEntry {
         }
     }
 
+    /// 只认真实元数据里的 id；没有就返回空串，不拿文件名顶替。
     pub fn display_id(&self) -> &str {
         self.metadata
             .first()
             .map(|meta| meta.id.as_str())
-            .unwrap_or_else(|| self.file.name.as_str())
+            .unwrap_or("")
     }
 
     pub fn display_name(&self) -> &str {
@@ -1437,10 +1438,8 @@ fn parse_manifest(text: &str, jar_name: &str) -> Option<ModMetadata> {
     let title = manifest_value(text, "Implementation-Title").unwrap_or_else(|| jar_name.to_owned());
     Some(ModMetadata {
         platform: Platform::LegacyForge,
-        id: jar_name
-            .trim_end_matches(".jar")
-            .trim_end_matches(DISABLED_SUFFIX)
-            .to_owned(),
+        // MANIFEST 不是模组声明，只有标题/版本能参考；别用文件名冒充 mod id。
+        id: String::new(),
         name: title,
         version: manifest_value(text, "Implementation-Version").unwrap_or_else(|| "-".to_owned()),
         description: None,

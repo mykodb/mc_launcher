@@ -27,13 +27,13 @@ pub(super) struct ModRow {
     pub(super) name: String,
     pub(super) enabled: bool,
     pub(super) title: String,
+    /// 有中文主标题时额外显示英文原名（灰色小字）。
+    pub(super) english: Option<String>,
     pub(super) subtitle: String,
     /// 版本号（可能缺）。
     pub(super) version: Option<String>,
-    /// mod id（可能缺）。
+    /// mod id（只用来归组重复项，不显示）。
     pub(super) mod_id: Option<String>,
-    /// 文件大小，总是有。
-    pub(super) size: String,
     /// 平台名，排在最后一列；带 `url` 的可点击。
     pub(super) links: Vec<RowPart>,
     pub(super) icon: Option<egui::TextureHandle>,
@@ -131,16 +131,19 @@ pub(super) fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
                 let meta = scan.meta.get(&entry.name);
                 let source = scan.source.get(&entry.name);
                 let title = meta
-                    .map(|(_, name, _)| name.clone())
+                    .map(|(_, name, _, _)| name.clone())
                     .unwrap_or_else(|| entry.name.clone());
+                let english = meta.and_then(|(_, _, _, english)| english.clone());
                 let mut links: Vec<RowPart> = Vec::new();
                 let mut version_text: Option<String> = None;
                 let mut mod_id: Option<String> = None;
-                if let Some((id, _, version)) = meta {
+                if let Some((id, _, version, _)) = meta {
                     if !version.contains("${") {
                         version_text = Some(version.clone());
                     }
-                    mod_id = Some(id.clone());
+                    if !id.is_empty() {
+                        mod_id = Some(id.clone());
+                    }
                 }
                 let size = crate::gui::pages::format_size(entry.size);
                 if let Some(identity) = source {
@@ -171,6 +174,7 @@ pub(super) fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
                         });
                     }
                 }
+                let mod_id_map = mod_id.clone();
                 let mut subtitle_parts = Vec::new();
                 if let Some(version) = &version_text {
                     subtitle_parts.push(version.as_str());
@@ -188,10 +192,10 @@ pub(super) fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
                     name: entry.name.clone(),
                     enabled: entry.enabled,
                     title,
+                    english,
                     subtitle,
                     version: version_text,
-                    mod_id,
-                    size,
+                    mod_id: mod_id_map,
                     links,
                     icon: scan.icons.get(&entry.name).and_then(|icon| icon.clone()),
                 }
@@ -232,57 +236,157 @@ pub(super) fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
         .map(|filter| measure(ui, filter.label(), small_font.clone()) + 2.0 * theme::SPACE_2)
         .sum::<f32>()
         + gap * (ModsFilter::ALL.len() as f32 - 1.0);
-    let enabled = rows.iter().filter(|row| row.enabled).count();
-    let counts = format!(
-        "{} 项 · 启用 {enabled} · 禁用 {}",
-        rows.len(),
-        rows.len() - enabled
-    );
-    let right_width = measure(ui, &counts, small_font.clone())
+    // 三个文字按钮各有自己的左右内边距，宽度要按「文字 + 2×padding」逐个算。
+    let button_pad = 2.0 * ui.spacing().button_padding.x;
+    let right_width = measure(ui, "刷新", small_font.clone())
         + gap
-        + measure(ui, "刷新", small_font.clone())
-        + 2.0 * ui.spacing().button_padding.x;
+        + measure(ui, "重复", small_font.clone())
+        + gap
+        + measure(ui, "更新", small_font.clone())
+        + 3.0 * button_pad;
     let clear_width = if query.is_empty() {
         0.0
     } else {
         measure(ui, "清除", small_font.clone()) + 2.0 * ui.spacing().button_padding.x + gap
     };
-    // 固定高度：切换筛选/出现「清除」时工具栏不上下跳。
-    ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width(), theme::CONTROL_HEIGHT_EMPHASIS),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            let search_width =
-                (ui.available_width() - chips_width - right_width - clear_width - 3.0 * gap)
-                    .max(160.0);
-            ui.add_sized(
-                [search_width, theme::CONTROL_HEIGHT],
-                egui::TextEdit::singleline(&mut query).hint_text("搜索名称、id 或文件名"),
-            );
-            if !query.is_empty() && theme::text_button(ui, palette, "清除").clicked() {
-                query.clear();
+    // 窗口窄（侧栏/任务抽屉都开着）时一行放不下，拆成两行，别让控件互相压字。
+    const SEARCH_MIN: f32 = 160.0;
+    let single_need = chips_width + right_width + clear_width + 3.0 * gap + SEARCH_MIN;
+    let narrow = ui.available_width() < single_need;
+    let draw_filters = |ui: &mut egui::Ui, app: &mut GuiApp| {
+        for filter in ModsFilter::ALL {
+            if components::chip(ui, palette, filter.label(), app.mods_filter == filter) {
+                app.mods_filter = filter;
             }
-            for filter in ModsFilter::ALL {
-                if components::chip(ui, palette, filter.label(), app.mods_filter == filter) {
-                    app.mods_filter = filter;
-                }
+        }
+    };
+    let draw_refresh = |ui: &mut egui::Ui, app: &mut GuiApp| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::text_button(ui, palette, "刷新").clicked() {
+                app.rescan_mods();
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::text_button(ui, palette, "刷新").clicked() {
-                    app.rescan_mods();
-                }
-                ui.label(
-                    egui::RichText::new(&counts)
-                        .size(theme::FONT_SMALL)
-                        .color(palette.text_dim),
+            if theme::text_button(ui, palette, "重复").clicked() {
+                app.mods_duplicates_open = true;
+            }
+            let update_label = if app.mods_updates_loading {
+                "更新中…"
+            } else {
+                "更新"
+            };
+            if theme::text_button(ui, palette, update_label).clicked() && !app.mods_updates_loading
+            {
+                // 先开弹窗，再慢慢查：结果边查边填进弹窗里。
+                app.mods_updates.clear();
+                app.mods_updates_checked.clear();
+                app.mods_updates_status.clear();
+                app.request_mod_updates();
+                app.mods_updates_open = app.mods_updates_loading;
+            }
+        });
+    };
+
+    // 固定每行高度：切换筛选/出现「清除」时工具栏不上下跳。
+    // 单行放不下时拆成多行：先搜索 + 清除，再筛选胶囊，计数/刷新放最后一行。
+    let toolbar_row = egui::vec2(ui.available_width(), theme::CONTROL_HEIGHT_EMPHASIS);
+    if narrow {
+        let width = ui.available_width();
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, theme::CONTROL_HEIGHT_EMPHASIS),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let search_width = (ui.available_width() - clear_width).max(120.0);
+                ui.add_sized(
+                    [search_width, theme::CONTROL_HEIGHT],
+                    egui::TextEdit::singleline(&mut query).hint_text("搜索名称、id 或文件名"),
                 );
-            });
-        },
-    );
+                if !query.is_empty() && theme::text_button(ui, palette, "清除").clicked() {
+                    query.clear();
+                }
+            },
+        );
+        let chips_and_refresh = ui.available_width() >= chips_width + right_width + 2.0 * gap;
+        let width = ui.available_width();
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, theme::CONTROL_HEIGHT_EMPHASIS),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                draw_filters(ui, app);
+                if chips_and_refresh {
+                    draw_refresh(ui, app);
+                }
+            },
+        );
+        if !chips_and_refresh {
+            let width = ui.available_width();
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, theme::CONTROL_HEIGHT_EMPHASIS),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| draw_refresh(ui, app),
+            );
+        }
+    } else {
+        ui.allocate_ui_with_layout(
+            toolbar_row,
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let search_width =
+                    (ui.available_width() - chips_width - right_width - clear_width - 3.0 * gap)
+                        .max(SEARCH_MIN);
+                ui.add_sized(
+                    [search_width, theme::CONTROL_HEIGHT],
+                    egui::TextEdit::singleline(&mut query).hint_text("搜索名称、id 或文件名"),
+                );
+                if !query.is_empty() && theme::text_button(ui, palette, "清除").clicked() {
+                    query.clear();
+                }
+                draw_filters(ui, app);
+                draw_refresh(ui, app);
+            },
+        );
+    }
     if query != app.content_filter {
         app.content_filter = query.clone();
     }
 
+    // 重复检查：同一个 mod id 有多份文件就归成一组。只标出来，不自动处理。
+    let mut duplicate_map: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        // 只统计启用中的文件：.jar.disabled 不会被游戏加载，留着不算冲突。
+        if !row.enabled {
+            continue;
+        }
+        if let Some(id) = row.mod_id.as_deref().filter(|id| !id.is_empty()) {
+            duplicate_map.entry(id.to_owned()).or_default().push(index);
+        }
+    }
+    let mut duplicate_groups: Vec<Vec<usize>> = duplicate_map
+        .into_values()
+        .filter(|members| members.len() > 1)
+        .collect();
+    duplicate_groups.sort_by_key(|members| members[0]);
+    app.mods_duplicates = duplicate_groups
+        .iter()
+        .map(|members| {
+            let first = &rows[members[0]];
+            super::DuplicateGroup {
+                title: first.title.clone(),
+                mod_id: first.mod_id.clone().unwrap_or_default(),
+                members: members
+                    .iter()
+                    .map(|index| {
+                        let row = &rows[*index];
+                        super::DuplicateMember {
+                            key: row.key.clone(),
+                            file_name: row.name.clone(),
+                            version: row.version.clone(),
+                            enabled: row.enabled,
+                        }
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
     // 4. 筛选 + 搜索：都只影响可见行，不动选择集合。
     let needle = app.content_filter.trim().to_lowercase();
     let visible: Vec<&ModRow> = rows
@@ -292,6 +396,10 @@ pub(super) fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
             needle.is_empty()
                 || row.title.to_lowercase().contains(&needle)
                 || row.name.to_lowercase().contains(&needle)
+                || row
+                    .english
+                    .as_deref()
+                    .is_some_and(|english| english.to_lowercase().contains(&needle))
                 || row.subtitle.to_lowercase().contains(&needle)
         })
         .collect();
@@ -301,7 +409,7 @@ pub(super) fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     let visible_keys: HashSet<&str> = visible.iter().map(|row| row.key.as_str()).collect();
 
-    // 副标题按列对齐：版本 / mod id / 大小 / 平台，宽度取当前可见行的最大值。
+    // 副标题按列对齐：版本 / mod id / 平台，宽度取当前可见行的最大值。
     let column_font = egui::FontId::proportional(theme::FONT_SMALL);
     let measure_text = |text: &str| -> f32 {
         ui.fonts_mut(|fonts| {
@@ -311,28 +419,32 @@ pub(super) fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
                 .x
         })
     };
-    // 每列留个上限：神人 mod 的 id 能长到没法看，超出的省略并悬停显示全文。
+    // 版本列留个上限：超出的省略并悬停显示全文。mod id 不显示（搜索仍然能匹配），
+    // 行内只留「版本 / 平台」，界面干净一些。
     const VERSION_COL_MAX: f32 = 142.0;
-    const MOD_ID_COL_MAX: f32 = 220.0;
-    const SIZE_COL_MAX: f32 = 80.0;
     let version_width = visible
         .iter()
         .filter_map(|row| row.version.as_deref())
         .map(measure_text)
         .fold(0.0_f32, f32::max)
         .min(VERSION_COL_MAX);
-    let mod_id_width = visible
+    // 平台列固定顺序（Modrinth / CurseForge / MC百科）：整块按「三个槽位都放下」的宽度
+    // 靠右对齐，块内文字从左开头；没有的平台不留空槽，后面的往前顶。
+    const PLATFORM_SLOTS: [&str; 3] = ["Modrinth", "CurseForge", "MC百科"];
+    let slots_gap = theme::SPACE_3;
+    let slot_font = egui::FontId::proportional(theme::FONT_SMALL);
+    let slots_total: f32 = PLATFORM_SLOTS
         .iter()
-        .filter_map(|row| row.mod_id.as_deref())
-        .map(measure_text)
-        .fold(0.0_f32, f32::max)
-        .min(MOD_ID_COL_MAX);
-    let size_width = visible
-        .iter()
-        .map(|row| measure_text(&row.size))
-        .fold(0.0_f32, f32::max)
-        .min(SIZE_COL_MAX);
-
+        .map(|label| {
+            ui.fonts_mut(|fonts| {
+                fonts
+                    .layout_no_wrap((*label).to_owned(), slot_font.clone(), egui::Color32::WHITE)
+                    .size()
+                    .x
+            })
+        })
+        .sum::<f32>()
+        + slots_gap * (PLATFORM_SLOTS.len() as f32 - 1.0);
     // 5. 表头：选中计数 + 批量操作共用一行。
     let selected = app.mods_selected.len();
     let hidden = app
@@ -341,42 +453,101 @@ pub(super) fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
         .filter(|key| !visible_keys.contains(key.as_str()))
         .count();
     // 固定高度：选中/未选中、按钮出现与否都不改变这一行占位。
-    ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width(), theme::CONTROL_HEIGHT_EMPHASIS),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            // 空内容时 scope 的实际高度是 0，会让列表上下跳；强制占满这一行高度。
-            ui.set_min_height(theme::CONTROL_HEIGHT_EMPHASIS);
-            if selected > 0 {
-                ui.add_space(theme::SPACE_3);
-                let mut text = format!("已选 {selected} 项");
-                if hidden > 0 {
-                    text.push_str(&format!("（其中 {hidden} 项被筛选隐藏）"));
-                }
-                ui.label(
-                    egui::RichText::new(text)
-                        .size(theme::FONT_SMALL)
-                        .color(palette.text_dim),
-                );
+    // 窗口窄时把「已选 N 项」和批量按钮拆成两行，避免压字。
+    let header_text = if selected > 0 {
+        let mut text = format!("已选 {selected} 项");
+        if hidden > 0 {
+            text.push_str(&format!("（其中 {hidden} 项被筛选隐藏）"));
+        }
+        text
+    } else {
+        String::new()
+    };
+    let buttons_width = 3.0
+        * (2.0 * ui.spacing().button_padding.x + measure(ui, "禁用", small_font.clone()))
+        + 3.0 * gap;
+    // 表头左侧常驻「全选 / 取消全选」，省得整页一行行勾。
+    let all_selected = visible
+        .iter()
+        .all(|row| app.mods_selected.contains(&row.key));
+    let select_all_text = if all_selected {
+        "取消全选"
+    } else {
+        "全选"
+    };
+    let select_all_width = theme::SPACE_3
+        + measure(ui, select_all_text, small_font.clone())
+        + 2.0 * ui.spacing().button_padding.x;
+    let label_width = select_all_width
+        + if selected > 0 {
+            gap + measure(ui, &header_text, small_font.clone())
+        } else {
+            0.0
+        };
+    let header_narrow =
+        selected > 0 && ui.available_width() < label_width + buttons_width + 2.0 * gap;
+    let draw_header_label = |ui: &mut egui::Ui, app: &mut GuiApp| {
+        ui.set_min_height(theme::CONTROL_HEIGHT_EMPHASIS);
+        if theme::text_button(ui, palette, select_all_text).clicked() {
+            if all_selected {
+                app.mods_selected
+                    .retain(|key| !visible_keys.contains(key.as_str()));
+            } else {
+                app.mods_selected
+                    .extend(visible_keys.iter().map(|key| (*key).to_owned()));
             }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if selected == 0 {
-                    return;
-                }
-                if theme::danger_button_small(ui, palette, "删除").clicked() {
-                    app.request_mods_delete();
-                }
-                let keys: Vec<String> = app.mods_selected.iter().cloned().collect();
-                if theme::secondary_button(ui, palette, "禁用").clicked() {
-                    app.set_mods_enabled(&keys, false);
-                }
-                if theme::secondary_button(ui, palette, "启用").clicked() {
-                    app.set_mods_enabled(&keys, true);
-                }
-            });
-        },
-    );
+            app.mods_anchor = None;
+        }
+        if selected > 0 {
+            ui.add_space(gap);
+            ui.label(
+                egui::RichText::new(&header_text)
+                    .size(theme::FONT_SMALL)
+                    .color(palette.text_dim),
+            );
+        }
+    };
+    let draw_header_buttons = |ui: &mut egui::Ui, app: &mut GuiApp| {
+        ui.set_min_height(theme::CONTROL_HEIGHT_EMPHASIS);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if selected == 0 {
+                return;
+            }
+            if theme::danger_button_small(ui, palette, "删除").clicked() {
+                app.request_mods_delete();
+            }
+            let keys: Vec<String> = app.mods_selected.iter().cloned().collect();
+            if theme::secondary_button(ui, palette, "禁用").clicked() {
+                app.set_mods_enabled(&keys, false);
+            }
+            if theme::secondary_button(ui, palette, "启用").clicked() {
+                app.set_mods_enabled(&keys, true);
+            }
+        });
+    };
+    if header_narrow {
+        let width = ui.available_width();
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, theme::CONTROL_HEIGHT_EMPHASIS),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| draw_header_label(ui, app),
+        );
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, theme::CONTROL_HEIGHT_EMPHASIS),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| draw_header_buttons(ui, app),
+        );
+    } else {
+        let width = ui.available_width();
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, theme::CONTROL_HEIGHT_EMPHASIS),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                draw_header_label(ui, app);
+                draw_header_buttons(ui, app);
+            },
+        );
+    }
     // 6. 行列表：自绘，行内有点击 / 复选框 / 开关三个热区。
     let mut clicks: Vec<(usize, bool)> = Vec::new(); // (可见下标, shift)
     let mut toggles: Vec<(String, bool)> = Vec::new();
@@ -539,7 +710,7 @@ pub(super) fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
                 // 卡片上不写「启用/禁用」，状态只看右侧开关。
                 let status_right = toggle_rect.left() - theme::SPACE_2;
 
-                // 标题 + 副标题：副标题按列对齐（版本 / mod id / 大小 / 平台）。
+                // 标题 + 副标题：副标题按列对齐（版本 / mod id / 平台）。
                 let text_left = left;
                 let title_color = if row.enabled {
                     palette.text
@@ -549,27 +720,61 @@ pub(super) fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
                 let subtitle_font = egui::FontId::proportional(theme::FONT_SMALL);
                 let column_gap = theme::SPACE_4;
                 let version_x = text_left;
-                let mod_id_x = version_x + version_width + column_gap;
-                let size_x = mod_id_x + mod_id_width + column_gap;
-                let links_x = size_x + size_width + column_gap;
+                let links_x = version_x + version_width + column_gap;
                 let available = (status_right - theme::SPACE_4) - text_left;
                 let title_font = egui::FontId::proportional(theme::FONT_BODY);
-                let title_text = ellipsize(ui, &row.title, title_font.clone(), available);
+                // 有中文主标题时，英文原名用灰色小字跟在后面（没有就不占位置）。
+                let english_font = egui::FontId::proportional(theme::FONT_SMALL);
+                let english = row.english.clone().filter(|name| !name.is_empty());
+                let english_reserve = english
+                    .as_ref()
+                    .map(|name| {
+                        let width = ui
+                            .painter()
+                            .layout_no_wrap(name.clone(), english_font.clone(), palette.text_dim)
+                            .size()
+                            .x
+                            + theme::SPACE_2;
+                        width.min(available * 0.5)
+                    })
+                    .unwrap_or(0.0);
+                let title_text = ellipsize(
+                    ui,
+                    &row.title,
+                    title_font.clone(),
+                    (available - english_reserve).max(40.0),
+                );
                 let title_galley = ui
                     .painter()
                     .layout_no_wrap(title_text, title_font, title_color);
-                ui.painter().galley(
-                    egui::pos2(text_left, rect.center().y - 20.0),
-                    title_galley,
+                let text_clip = egui::Rect::from_min_max(
+                    egui::pos2(text_left, rect.top()),
+                    egui::pos2(status_right, rect.bottom()),
+                );
+                let title_y = rect.center().y - 20.0;
+                ui.painter().with_clip_rect(text_clip).galley(
+                    egui::pos2(text_left, title_y),
+                    title_galley.clone(),
                     title_color,
                 );
+                if let Some(english) = english {
+                    let english_x = text_left + title_galley.size().x + theme::SPACE_2;
+                    let english_avail = (status_right - english_x).max(0.0);
+                    let english_text = ellipsize(ui, &english, english_font.clone(), english_avail);
+                    let english_galley =
+                        ui.painter()
+                            .layout_no_wrap(english_text, english_font, palette.text_dim);
+                    let english_y =
+                        title_y + (title_galley.size().y - english_galley.size().y) / 2.0;
+                    ui.painter().with_clip_rect(text_clip).galley(
+                        egui::pos2(english_x, english_y),
+                        english_galley,
+                        palette.text_dim,
+                    );
+                }
                 let subtitle_top = rect.center().y + 2.0;
                 let mut link_hovered = false;
-                let columns = [
-                    (version_x, version_width, row.version.as_deref()),
-                    (mod_id_x, mod_id_width, row.mod_id.as_deref()),
-                    (size_x, size_width, Some(row.size.as_str())),
-                ];
+                let columns = [(version_x, version_width, row.version.as_deref())];
                 for (column_index, (column_x, column_max, text)) in columns.into_iter().enumerate()
                 {
                     let Some(text) = text else {
@@ -597,38 +802,27 @@ pub(super) fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
                         cell.on_hover_text(text);
                     }
                 }
-                // 平台列：和上面的列同一行，链接之间用 · 分隔。
-                let mut x = links_x;
-                for (link_index, link) in row.links.iter().enumerate() {
-                    if link_index > 0 {
-                        let sep = ui.painter().layout_no_wrap(
-                            " · ".to_owned(),
-                            subtitle_font.clone(),
-                            palette.text_dim,
-                        );
-                        let sep_width = sep.size().x;
-                        if x + sep_width > status_right {
-                            break;
-                        }
-                        ui.painter()
-                            .galley(egui::pos2(x, subtitle_top), sep, palette.text_dim);
-                        x += sep_width;
-                    }
+                // 平台列：整块靠右，块内从左开头；没有的平台不留空槽，后面的往前顶。
+                let mut slot_x = (status_right - slots_total).max(links_x);
+                for (slot_index, label) in PLATFORM_SLOTS.iter().enumerate() {
+                    let Some(link) = row.links.iter().find(|link| link.text == *label) else {
+                        continue;
+                    };
                     let galley = ui.painter().layout_no_wrap(
                         link.text.clone(),
                         subtitle_font.clone(),
                         palette.text_dim,
                     );
-                    if x + galley.size().x > status_right {
+                    if slot_x + galley.size().x > status_right {
                         break;
                     }
                     let link_rect =
-                        egui::Rect::from_min_size(egui::pos2(x, subtitle_top), galley.size());
+                        egui::Rect::from_min_size(egui::pos2(slot_x, subtitle_top), galley.size());
                     match &link.url {
                         Some(url) => {
                             let response_link = ui.interact(
                                 link_rect,
-                                ui.scope_id().with(("mod_platform", &row.key, link_index)),
+                                ui.scope_id().with(("mod_platform", &row.key, slot_index)),
                                 egui::Sense::click(),
                             );
                             let hovered = response_link.hovered();
@@ -658,7 +852,7 @@ pub(super) fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
                             ui.painter().galley(link_rect.min, galley, palette.text_dim);
                         }
                     }
-                    x = link_rect.right();
+                    slot_x = link_rect.right() + slots_gap;
                 }
                 // 普通点击留给之后的详情页；Shift+点击切换选中；范围选择用框选。
                 if response.clicked() && !toggle.hovered() && !link_hovered {
