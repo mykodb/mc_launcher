@@ -66,6 +66,91 @@ pub(super) fn platform_label(platform: &str) -> &'static str {
     }
 }
 
+/// 归并「重复的模组」，返回每组在 `rows` 里的下标（组内按出现顺序，组间按首项排序）。
+///
+/// 两种重复都要算：
+///
+/// - **同一个 mod id 多份**：典型是更新时旧文件没删。
+/// - **同一模组来自两个不同平台**：两个平台的项目 id 完全不像（`AANobbMI` vs
+///   `394468`），只能按归一化文件名（去掉版本号/加载器后缀）认出来。这两份在
+///   启动时会互相冲突，所以要标出来。
+///
+/// 只统计启用中的文件——`.jar.disabled` 不会被游戏加载，留着不算冲突。
+fn duplicate_groups(rows: &[ModRow]) -> Vec<Vec<usize>> {
+    let mut duplicate_map: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        if !row.enabled {
+            continue;
+        }
+        if let Some(id) = row.mod_id.as_deref().filter(|id| !id.is_empty()) {
+            duplicate_map.entry(id.to_owned()).or_default().push(index);
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = duplicate_map
+        .into_values()
+        .filter(|members| members.len() > 1)
+        .collect();
+
+    let mut by_file_stem: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        if !row.enabled || row.project_id.is_none() {
+            continue;
+        }
+        by_file_stem
+            .entry(crate::core::relations::file_stem_key(&row.name))
+            .or_default()
+            .push(index);
+    }
+    let already: HashSet<usize> = groups.iter().flatten().copied().collect();
+    for members in by_file_stem.into_values() {
+        if members.len() < 2 {
+            continue;
+        }
+        // 必须真的来自两个**不同的平台**：同一个平台的两个版本（旧版没删）是
+        // 常规的「重复」，而不同平台的同名文件才是跨平台撞车。
+        let platforms: HashSet<&str> = members
+            .iter()
+            .filter_map(|index| rows[*index].source_platform.as_deref())
+            .collect();
+        if platforms.len() < 2 {
+            continue;
+        }
+        let fresh: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|index| !already.contains(index))
+            .collect();
+        if fresh.len() > 1 {
+            groups.push(fresh);
+        }
+    }
+    groups.sort_by_key(|members| members[0]);
+    groups
+}
+
+/// 按状态筛选 + 搜索词挑出这一帧要显示的行。
+///
+/// 搜索词先 `trim` 再转小写，空串表示不按文字过滤；命中范围是中文标题、文件名、
+/// 英文原名、副标题四处。
+fn visible_rows<'a>(rows: &'a [ModRow], filter: ModsFilter, query: &str) -> Vec<&'a ModRow> {
+    let needle = query.trim().to_lowercase();
+    rows.iter()
+        .filter(|row| filter.accepts(row))
+        .filter(|row| {
+            needle.is_empty()
+                || row.title.to_lowercase().contains(&needle)
+                || row.name.to_lowercase().contains(&needle)
+                || row
+                    .english
+                    .as_deref()
+                    .is_some_and(|english| english.to_lowercase().contains(&needle))
+                || row.subtitle.to_lowercase().contains(&needle)
+        })
+        .collect()
+}
+
 /// 把文字截到 `max` 宽以内，末尾补省略号；用于行里的单行标题。
 pub(super) fn ellipsize(ui: &egui::Ui, text: &str, font: egui::FontId, max: f32) -> String {
     let width = |text: String| {
@@ -370,60 +455,8 @@ pub(super) fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.content_filter = query.clone();
     }
 
-    // 重复检查：同一个 mod id 有多份文件就归成一组。只标出来，不自动处理。
-    let mut duplicate_map: std::collections::HashMap<String, Vec<usize>> =
-        std::collections::HashMap::new();
-    for (index, row) in rows.iter().enumerate() {
-        // 只统计启用中的文件：.jar.disabled 不会被游戏加载，留着不算冲突。
-        if !row.enabled {
-            continue;
-        }
-        if let Some(id) = row.mod_id.as_deref().filter(|id| !id.is_empty()) {
-            duplicate_map.entry(id.to_owned()).or_default().push(index);
-        }
-    }
-    let mut duplicate_groups: Vec<Vec<usize>> = duplicate_map
-        .into_values()
-        .filter(|members| members.len() > 1)
-        .collect();
-    // 跨平台同一模组：两个平台的项目 id 长得完全不一样（`AANobbMI` vs `394468`），
-    // 光比 mod id 发现不了「Modrinth 装了一份、CurseForge 又装了一份」——而这两份
-    // 在启动时会互相冲突。按文件名归一化（去掉版本号/加载器后缀）把它们归成一组。
-    let mut by_file_stem: std::collections::HashMap<String, Vec<usize>> =
-        std::collections::HashMap::new();
-    for (index, row) in rows.iter().enumerate() {
-        if !row.enabled || row.project_id.is_none() {
-            continue;
-        }
-        by_file_stem
-            .entry(crate::core::relations::file_stem_key(&row.name))
-            .or_default()
-            .push(index);
-    }
-    let already: HashSet<usize> = duplicate_groups.iter().flatten().copied().collect();
-    for members in by_file_stem.into_values() {
-        if members.len() < 2 {
-            continue;
-        }
-        // 必须真的来自两个**不同的平台**：同一个平台的两个版本（旧版没删）是
-        // 常规的「重复」，而不同平台的同名文件才是跨平台撞车。
-        let platforms: HashSet<&str> = members
-            .iter()
-            .filter_map(|index| rows[*index].source_platform.as_deref())
-            .collect();
-        if platforms.len() < 2 {
-            continue;
-        }
-        let fresh: Vec<usize> = members
-            .iter()
-            .copied()
-            .filter(|index| !already.contains(index))
-            .collect();
-        if fresh.len() > 1 {
-            duplicate_groups.push(fresh);
-        }
-    }
-    duplicate_groups.sort_by_key(|members| members[0]);
+    // 重复检查：同一个 mod id 多份、或同一模组从两个平台各装了一份。
+    let duplicate_groups = duplicate_groups(&rows);
     // 跨平台归组依赖 `entry.cross`，而它是逐条异步查的、还可能因为早期「只比首位作者」
     // 被错误地标成 cross_checked=true。这里把「还没交叉核对过的项目」重新排进队列，
     // 让后台按新规则再查一遍（`market_cross_pending` 去重，不会刷屏）。
@@ -480,21 +513,7 @@ pub(super) fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
         })
         .collect();
     // 4. 筛选 + 搜索：都只影响可见行，不动选择集合。
-    let needle = app.content_filter.trim().to_lowercase();
-    let visible: Vec<&ModRow> = rows
-        .iter()
-        .filter(|row| app.mods_filter.accepts(row))
-        .filter(|row| {
-            needle.is_empty()
-                || row.title.to_lowercase().contains(&needle)
-                || row.name.to_lowercase().contains(&needle)
-                || row
-                    .english
-                    .as_deref()
-                    .is_some_and(|english| english.to_lowercase().contains(&needle))
-                || row.subtitle.to_lowercase().contains(&needle)
-        })
-        .collect();
+    let visible = visible_rows(&rows, app.mods_filter, &app.content_filter);
     if visible.is_empty() {
         theme::hint(ui, palette, "没有匹配的模组");
         return;
@@ -1059,4 +1078,129 @@ pub(super) fn tab_button(
         );
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 造一行；只填归组/筛选用得到的字段，其余留空。
+    fn row(name: &str, mod_id: Option<&str>) -> ModRow {
+        ModRow {
+            key: name.to_owned(),
+            name: name.to_owned(),
+            enabled: true,
+            title: name.trim_end_matches(".jar").to_owned(),
+            english: None,
+            subtitle: String::new(),
+            version: None,
+            mod_id: mod_id.map(str::to_owned),
+            project_id: None,
+            source_platform: None,
+            project_key: None,
+            links: Vec::new(),
+            icon: None,
+        }
+    }
+
+    fn with_platform(mut row: ModRow, project: &str, platform: &str) -> ModRow {
+        row.project_id = Some(project.to_owned());
+        row.source_platform = Some(platform.to_owned());
+        row
+    }
+
+    #[test]
+    fn same_mod_id_groups_as_duplicate() {
+        // 同一个 mod id 装了两份（更新时旧文件没删）——必须归成一组。
+        let rows = vec![
+            row("jei-1.21-19.2.0.jar", Some("jei")),
+            row("sodium-0.6.jar", Some("sodium")),
+            row("jei-1.21-19.2.20.jar", Some("jei")),
+        ];
+        let groups = duplicate_groups(&rows);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0], vec![0, 2]);
+    }
+
+    #[test]
+    fn disabled_files_are_not_duplicates() {
+        // 禁用文件不会被游戏加载，留着不算冲突。
+        let mut disabled = row("jei-old.jar", Some("jei"));
+        disabled.enabled = false;
+        let rows = vec![row("jei-new.jar", Some("jei")), disabled];
+        assert!(
+            duplicate_groups(&rows).is_empty(),
+            "只有一个启用文件时不该成组"
+        );
+    }
+
+    #[test]
+    fn same_platform_versions_are_not_cross_platform_duplicates() {
+        // 同一平台的两个版本（旧版没删）不算「跨平台撞车」。
+        let rows = vec![
+            with_platform(row("sodium-0.6.13.jar", None), "AANobbMI", "modrinth"),
+            with_platform(row("sodium-0.6.12.jar", None), "AANobbMI", "modrinth"),
+        ];
+        assert!(duplicate_groups(&rows).is_empty());
+    }
+
+    #[test]
+    fn two_platforms_with_same_mod_name_group_together() {
+        // 同一模组从 Modrinth 和 CurseForge 各装一份：项目 id 完全不同，
+        // 只能靠归一化文件名认出来——这两份会互相冲突。
+        let rows = vec![
+            with_platform(row("sodium-0.6.13.jar", None), "AANobbMI", "modrinth"),
+            with_platform(row("sodium-0.6.12.jar", None), "394468", "curseforge"),
+        ];
+        let groups = duplicate_groups(&rows);
+        assert_eq!(groups.len(), 1, "跨平台同名应当归成一组");
+        assert_eq!(groups[0], vec![0, 1]);
+    }
+
+    #[test]
+    fn cross_platform_group_does_not_swallow_seen_rows() {
+        // 已经在 mod-id 组里的行不能再被跨平台组重复收录。
+        let rows = vec![
+            with_platform(row("sodium-a.jar", Some("sodium")), "AANobbMI", "modrinth"),
+            with_platform(row("sodium-b.jar", Some("sodium")), "394468", "curseforge"),
+        ];
+        let groups = duplicate_groups(&rows);
+        let total: usize = groups.iter().map(|g| g.len()).sum();
+        assert_eq!(total, 2, "两行各归属一次，不应重复收录");
+        assert_eq!(groups.len(), 1);
+    }
+
+    #[test]
+    fn filter_and_search_narrow_visible_rows() {
+        let mut disabled = row("iris.jar", None);
+        disabled.enabled = false;
+        let rows = vec![row("sodium.jar", None), row("iris.jar", None), disabled];
+
+        // 筛选：只看启用 / 只看禁用 / 全部。
+        assert_eq!(visible_rows(&rows, ModsFilter::All, "").len(), 3);
+        assert_eq!(visible_rows(&rows, ModsFilter::Enabled, "").len(), 2);
+        let only_disabled = visible_rows(&rows, ModsFilter::Disabled, "");
+        assert_eq!(only_disabled.len(), 1);
+        assert_eq!(only_disabled[0].name, "iris.jar");
+
+        // 搜索：大小写不敏感，能匹配文件名。
+        assert_eq!(visible_rows(&rows, ModsFilter::All, "SODIUM").len(), 1);
+        // 搜索与筛选叠加。
+        assert_eq!(visible_rows(&rows, ModsFilter::Disabled, "sodium").len(), 0);
+        // 空串与纯空白都等于不过滤。
+        assert_eq!(visible_rows(&rows, ModsFilter::All, "   ").len(), 3);
+    }
+
+    #[test]
+    fn search_matches_english_name_and_subtitle() {
+        let mut with_english = row("模组.jar", None);
+        with_english.title = "钠".to_owned();
+        with_english.english = Some("Sodium".to_owned());
+        let mut with_subtitle = row("other.jar", None);
+        with_subtitle.subtitle = "Fabric API".to_owned();
+        let rows = vec![with_english, with_subtitle];
+
+        assert_eq!(visible_rows(&rows, ModsFilter::All, "sodium").len(), 1);
+        assert_eq!(visible_rows(&rows, ModsFilter::All, "fabric").len(), 1);
+    }
 }
