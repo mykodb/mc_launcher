@@ -86,6 +86,10 @@ pub enum Progress {
         ok: bool,
         skipped: bool,
     },
+    /// 当前文件上一次尝试断了，正在重连重下（`attempt` 是第几次尝试，从 2 开始）。
+    ///
+    /// 已有字节不丢：界面只是在副标题里标一句「重试 2/3」，别让人以为卡死。
+    Retrying { attempt: u32 },
     /// 游戏输出的一行（只有走管道模式才有，见 [`crate::core::launch::spawn_with`]）。
     GameLine { stream: GameStream, line: String },
 }

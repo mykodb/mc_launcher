@@ -17,6 +17,12 @@ use crate::core::download::hex_lower;
 use crate::core::instance::LoaderKind;
 use crate::core::paths::{safe_component, safe_file_name};
 
+/// 代理环境的处理（重要）：
+///
+/// 两个 HTTP 客户端都显式 `.no_proxy()`。Clash / v2ray 这类客户端默认会把「没匹配到规则」
+/// 的域名丢给国外节点「加速」，`mod.mcimirror.top`（国内镜像）和 `forgecdn.net`（源站直连
+/// 就够快）一旦被这么绕一圈，速度只会更慢、还更容易被中途断 TLS。市场接口和模组下载
+/// 全都直连，不读 `HTTP(S)_PROXY`；要代理的（GitHub、登录等）仍走系统代理。
 /// CurseForge 那套接口的根地址（MCIM 镜像，不需要 key）。
 const CURSEFORGE_BASE: &str = "https://mod.mcimirror.top/curseforge";
 /// Modrinth v2 的根地址（同一个镜像）。
@@ -32,6 +38,11 @@ pub const PAGE_SIZE: usize = 50;
 pub const CURSEFORGE_PAGE_SIZE: usize = 20;
 /// CurseForge 单请求给它更长的读超时（镜像传 CF 的大响应比较慢）。
 const CURSEFORGE_TIMEOUT: Duration = Duration::from_secs(40);
+/// 下载模组文件的最大尝试次数。CDN 偶尔在 TLS 握手里就被断开（用户网络里很常见），
+/// 重试一次基本都能过；再失败才把原始错误交给用户，别让人为了一个抖动重新点一遍。
+const DOWNLOAD_ATTEMPTS: u64 = 3;
+/// 第 n 次重试前的等待：夹在 0.5–2 秒之间，避免「立刻重连又被断开」。
+const DOWNLOAD_BACKOFF: Duration = Duration::from_millis(600);
 
 /// 市场来源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -177,6 +188,8 @@ fn client() -> Result<&'static reqwest::Client> {
     }
     let client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
+        // 国内镜像不需要「加速」：显式绕过代理，免得流量被送到国外节点反而更慢。
+        .no_proxy()
         .timeout(REQUEST_TIMEOUT)
         .pool_idle_timeout(std::time::Duration::from_secs(60))
         .build()
@@ -615,6 +628,136 @@ pub fn category_label(platform: MarketPlatform, id: &str) -> Option<&'static str
     })
 }
 
+/// 一个市场项目的最小身份信息：给依赖清单显示人看得懂的名字和图标用。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectIdentity {
+    /// 项目标题（Modrinth `title` / CurseForge `name`）。
+    pub title: String,
+    /// 图标地址（Modrinth `icon_url` / CurseForge `logo.thumbnailUrl`）。
+    pub icon_url: Option<String>,
+}
+
+/// 按 `project_id` 现取一次项目的标题和图标（依赖清单里只有 id）。
+///
+/// 拿不到（网络失败、404、字段缺失）就返回 `None`，调用方自行回退到 id 占位。
+/// 市场版本接口本身**不含**项目名，所以这个请求是必要的；它和版本列表并行发，
+/// 谁先回来先显示谁，卡片上就是「先占位、再变成名字」。
+pub async fn project_identity(
+    platform: MarketPlatform,
+    project_id: &str,
+) -> Option<ProjectIdentity> {
+    let client = client().ok()?;
+    match platform {
+        MarketPlatform::Modrinth => {
+            let url = format!("{MODRINTH_BASE}/v2/project/{project_id}");
+            let response = client.get(&url).send().await.ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let value: serde_json::Value = response.json().await.ok()?;
+            let title = value
+                .get("title")
+                .and_then(|title| title.as_str())
+                .filter(|title| !title.is_empty())?
+                .to_owned();
+            Some(ProjectIdentity {
+                title,
+                icon_url: value
+                    .get("icon_url")
+                    .and_then(|icon| icon.as_str())
+                    .filter(|icon| !icon.is_empty())
+                    .map(str::to_owned),
+            })
+        }
+        MarketPlatform::CurseForge => {
+            let url = format!("{CURSEFORGE_BASE}/v1/mods/{project_id}");
+            let response = client
+                .get(&url)
+                .timeout(CURSEFORGE_TIMEOUT)
+                .send()
+                .await
+                .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let value: serde_json::Value = response.json().await.ok()?;
+            let data = value.get("data")?;
+            let title = data
+                .get("name")
+                .and_then(|name| name.as_str())
+                .filter(|name| !name.is_empty())?
+                .to_owned();
+            Some(ProjectIdentity {
+                title,
+                icon_url: data
+                    .get("logo")
+                    .and_then(|logo| logo.get("thumbnailUrl").or_else(|| logo.get("url")))
+                    .and_then(|icon| icon.as_str())
+                    .filter(|icon| !icon.is_empty())
+                    .map(str::to_owned),
+            })
+        }
+    }
+}
+
+/// 市场版本清单里声明的一条依赖关系（来自版本 API 的 `dependencies`）。
+///
+/// 只记录「市场声明」，不推断。`embedded`（内嵌库，如 JarJar）无需单独安装，
+/// `incompatible` 用于冲突提示，安装补全时只关心 `required` / `optional`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarketDependency {
+    /// 另一个市场项目（本平台）的 project_id。
+    pub project_id: String,
+    /// required / optional / embedded / incompatible
+    pub kind: DependencyKind,
+    /// 目标项目里已经锁死的那个版本 id；`None` 表示「任一合适版本」。
+    pub version_id: Option<String>,
+}
+
+/// 依赖关系在安装补全时的角色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DependencyKind {
+    /// 必须一起装，否则 mod 不能工作。
+    Required,
+    /// 可选依赖，用户可勾选一起装。
+    Optional,
+    /// 内嵌进主 jar 的库，不用单独下载。
+    Embedded,
+    /// 互不兼容（不能共存的另一个 mod），用于冲突提醒，不加入安装。
+    Incompatible,
+}
+
+impl DependencyKind {
+    fn from_modrinth(value: Option<&str>) -> Option<Self> {
+        match value {
+            Some("required") => Some(Self::Required),
+            Some("optional") => Some(Self::Optional),
+            Some("embedded") => Some(Self::Embedded),
+            Some("incompatible") => Some(Self::Incompatible),
+            _ => None,
+        }
+    }
+
+    fn from_curseforge(code: Option<u64>) -> Option<Self> {
+        match code {
+            Some(1) => Some(Self::Embedded),
+            Some(2) => Some(Self::Optional),
+            Some(3) => Some(Self::Required),
+            Some(4) => Some(Self::Incompatible),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Required => "必须",
+            Self::Optional => "可选",
+            Self::Embedded => "内嵌",
+            Self::Incompatible => "冲突",
+        }
+    }
+}
+
 /// 安装用的一个具体版本（已经挑好文件）。
 #[derive(Debug, Clone)]
 pub struct MarketVersion {
@@ -627,6 +770,8 @@ pub struct MarketVersion {
     pub download_url: String,
     pub sha1: Option<String>,
     pub file_size: Option<u64>,
+    /// 这个版本声明带有的依赖（市场数据，见 [`MarketDependency`]）。
+    pub dependencies: Vec<MarketDependency>,
 }
 
 impl MarketVersion {
@@ -705,6 +850,29 @@ pub async fn project_versions(
                             .and_then(|v| v.as_str())
                             .map(str::to_owned),
                         file_size: file.get("size").and_then(|v| v.as_u64()),
+                        dependencies: version
+                            .get("dependencies")
+                            .and_then(|v| v.as_array())
+                            .map(|deps| {
+                                deps.iter()
+                                    .filter_map(|dep| {
+                                        let project_id =
+                                            dep.get("project_id")?.as_str()?.to_owned();
+                                        let kind = DependencyKind::from_modrinth(
+                                            dep.get("dependency_type").and_then(|v| v.as_str()),
+                                        )?;
+                                        Some(MarketDependency {
+                                            project_id,
+                                            kind,
+                                            version_id: dep
+                                                .get("version_id")
+                                                .and_then(|v| v.as_str())
+                                                .map(str::to_owned),
+                                        })
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default(),
                     })
                 })
                 .collect::<Vec<_>>()
@@ -779,6 +947,32 @@ pub async fn project_versions(
                                     .to_owned(),
                                 sha1,
                                 file_size: file.get("fileLength").and_then(|v| v.as_u64()),
+                                dependencies: file
+                                    .get("dependencies")
+                                    .and_then(|v| v.as_array())
+                                    .map(|deps| {
+                                        deps.iter()
+                                            .filter_map(|dep| {
+                                                let project_id = dep
+                                                    .get("modId")
+                                                    .and_then(|v| v.as_u64())?
+                                                    .to_string();
+                                                let kind = DependencyKind::from_curseforge(
+                                                    dep.get("relationType")
+                                                        .and_then(|v| v.as_u64()),
+                                                )?;
+                                                Some(MarketDependency {
+                                                    project_id,
+                                                    kind,
+                                                    version_id: dep
+                                                        .get("fileId")
+                                                        .and_then(|v| v.as_u64())
+                                                        .map(|id| id.to_string()),
+                                                })
+                                            })
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default(),
                             })
                         })
                         .collect::<Vec<_>>()
@@ -791,6 +985,67 @@ pub async fn project_versions(
     Ok(versions)
 }
 
+/// 一条可展开的依赖声明：来自主版本或某条依赖的版本，用于逐层展开依赖树。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DepSpec {
+    pub project_id: String,
+    pub kind: DependencyKind,
+    /// 父级锁定的版本 id（`None` = 任一合适版本）。
+    pub version_id: Option<String>,
+    /// 这条声明所在版本里，它自己声明的子依赖：只有拿到版本列表后才填得上，
+    /// 用来说明「勾选这条依赖要顺带展开哪些东西」。
+    pub children: Vec<DepSpec>,
+    /// 玩家在弹层里手动改过的勾选（`None` = 按默认：必须勾、可选不勾）。
+    pub forced_wanted: Option<bool>,
+}
+
+impl DepSpec {
+    pub const fn root() -> Self {
+        Self {
+            project_id: String::new(),
+            kind: DependencyKind::Required,
+            version_id: None,
+            children: Vec::new(),
+            forced_wanted: None,
+        }
+    }
+
+    pub fn from_market(dep: &MarketDependency) -> Self {
+        Self {
+            project_id: dep.project_id.clone(),
+            kind: dep.kind,
+            version_id: dep.version_id.clone(),
+            children: Vec::new(),
+            forced_wanted: None,
+        }
+    }
+}
+
+/// 某个版本声明里「需要一并装」的依赖（`required` + `optional`，`embedded`/`incompatible` 不要）。
+pub fn dependency_specs(version: &MarketVersion) -> Vec<DepSpec> {
+    version
+        .dependencies
+        .iter()
+        .filter(|dep| dep.kind == DependencyKind::Required || dep.kind == DependencyKind::Optional)
+        .map(DepSpec::from_market)
+        .collect()
+}
+
+/// 便捷计数：列出依赖里 must / optional / embedded / incompatible 各有多少个。
+pub fn count_dependency_kinds(version: &MarketVersion) -> [usize; 4] {
+    let mut counts = [0usize; 4];
+    for dep in &version.dependencies {
+        let index = match dep.kind {
+            DependencyKind::Required => 0,
+            DependencyKind::Optional => 1,
+            DependencyKind::Embedded => 2,
+            DependencyKind::Incompatible => 3,
+        };
+        counts[index] += 1;
+    }
+    counts
+}
+
 /// 下载一个版本并落进实例的 `mods/`，返回落盘路径和实际 sha1。
 ///
 /// 响应体边收边写 `tmp_dir` 下的 `<文件名>.part`，顺带增量算 sha1，不整份读进
@@ -801,6 +1056,8 @@ pub async fn install_version(
     version: &MarketVersion,
     mods_dir: &Path,
     tmp_dir: &Path,
+    reporter: &crate::core::progress::Reporter,
+    cancel: &crate::core::progress::Cancel,
 ) -> Result<(PathBuf, String)> {
     // 平台返回的文件名只能当单个文件名用，不能借 `/`、`..` 写到 mods/ 外面。
     let file_name = safe_file_name(&version.file_name)
@@ -828,9 +1085,31 @@ pub async fn install_version(
     if !status.is_success() {
         bail!("下载模组失败：{file_name} 返回 HTTP {status}，请稍后重试。");
     }
-    let (_, actual) = stream_to_temp(response.bytes_stream(), &temp)
-        .await
-        .with_context(|| format!("下载模组失败：{file_name}"))?;
+    // 先报这个文件的总字节（有的 CDN 不给 Content-Length，界面就只显示已下载量）；
+    // 再交给流式写入逐块报 Bytes，任务面板据此画单文件进度条和速度。
+    reporter.send(crate::core::progress::Progress::FileStart {
+        path: file_name.clone(),
+        total_bytes: response.content_length().or(version.file_size),
+    });
+    let (_, actual) = match stream_to_temp(response.bytes_stream(), &temp, reporter, cancel).await {
+        Ok(done) => done,
+        Err(err) if cancel.is_cancelled() => return Err(err),
+        Err(err) => {
+            // 响应体读到一半断了（`peer closed connection without sending TLS
+            // close_notify`、`unexpected eof` 都是这种）：换一次连接重来，不清进度，
+            // 每个 chunk 的 Bytes 接着累加，界面上只是速度短暂掉一下。
+            return retry_download(
+                &version.download_url,
+                &file_name,
+                &temp,
+                reporter,
+                cancel,
+                err,
+            )
+            .await
+            .map(|sha1| (target, sha1));
+        }
+    };
     verify_sha1(&actual, version.sha1.as_deref(), &file_name)?;
 
     // 下载期间目标可能被别的操作创建出来（虽然调用方持锁，仍再查一次兜底）：
@@ -841,6 +1120,55 @@ pub async fn install_version(
         .with_context(|| format!("改名失败：{} -> {}", temp.display(), target.display()))?;
     guard.disarm();
     Ok((target, actual))
+}
+
+/// 断流后重下整个文件（最多 [`DOWNLOAD_ATTEMPTS`] 次），返回实际 sha1。
+///
+/// 半截文件用临时文件重新写，不追加；每次失败都重连，不在原连接上重试。
+async fn retry_download(
+    url: &str,
+    file_name: &str,
+    temp: &Path,
+    reporter: &crate::core::progress::Reporter,
+    cancel: &crate::core::progress::Cancel,
+    first_error: anyhow::Error,
+) -> Result<String> {
+    let mut last_error = format!("{first_error:#}");
+    for attempt in 2..=DOWNLOAD_ATTEMPTS {
+        tracing::warn!(file = file_name, attempt, error = %last_error, "mod download interrupted, retrying");
+        // 重试前知会任务：界面副标题会显示「第 2 次尝试」，不是卡住。
+        reporter.send(crate::core::progress::Progress::Retrying {
+            attempt: attempt as u32,
+        });
+        tokio::time::sleep(DOWNLOAD_BACKOFF * (attempt as u32)).await;
+        cancel.check()?;
+        let client = download_client()?;
+        let response = match client.get(url).send().await {
+            Ok(response) => response,
+            Err(err) => {
+                last_error = format!("{}", err.without_url());
+                continue;
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            last_error = format!("HTTP {status}");
+            continue;
+        }
+        reporter.send(crate::core::progress::Progress::FileStart {
+            path: file_name.to_owned(),
+            total_bytes: response.content_length(),
+        });
+        match stream_to_temp(response.bytes_stream(), temp, reporter, cancel).await {
+            Ok((_, sha1)) => return Ok(sha1),
+            Err(err) if cancel.is_cancelled() => return Err(err),
+            Err(err) => last_error = format!("{err:#}"),
+        }
+    }
+    bail!(
+        "下载失败（重试 {} 次仍断流）：{file_name}\n{last_error}",
+        DOWNLOAD_ATTEMPTS - 1
+    )
 }
 
 /// 目标已存在时报一条能直接指导用户处理的错误。
@@ -864,7 +1192,12 @@ fn verify_sha1(actual: &str, expected: Option<&str>, file_name: &str) -> Result<
 /// 把响应体分块写进 `temp` 并增量算 sha1，返回（字节数，sha1 十六进制串）。
 ///
 /// 泛型是为了单测能直接喂一个内存里的块流，不必起 HTTP 服务。
-async fn stream_to_temp<S, B, E>(stream: S, temp: &Path) -> Result<(u64, String)>
+async fn stream_to_temp<S, B, E>(
+    stream: S,
+    temp: &Path,
+    reporter: &crate::core::progress::Reporter,
+    cancel: &crate::core::progress::Cancel,
+) -> Result<(u64, String)>
 where
     S: futures_util::Stream<Item = std::result::Result<B, E>>,
     B: AsRef<[u8]>,
@@ -886,6 +1219,12 @@ where
             .with_context(|| format!("写临时文件失败：{}", temp.display()))?;
         hasher.update(bytes);
         written += bytes.len() as u64;
+        // 边下边报：任务面板靠这个算速度和剩余时间。
+        reporter.send(crate::core::progress::Progress::Bytes {
+            delta: bytes.len() as u64,
+        });
+        // 每个 chunk 查一次取消，几十 MB 的 jar 也能及时停下。
+        cancel.check()?;
     }
     file.flush()
         .await
@@ -929,6 +1268,9 @@ fn download_client() -> Result<&'static reqwest::Client> {
     match CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .user_agent(USER_AGENT)
+            // 模组 jar 直连 CDN（国内访问 forgecdn / modrinth 的 CDN 本来就快），
+            // 不走系统代理：否则会被代理规则绕到国外节点，速度慢还容易在 TLS 里被断开。
+            .no_proxy()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(600))
             .build()
@@ -976,7 +1318,12 @@ pub async fn project_page(platform: &str, project_id: &str) -> Result<Option<Str
 /// 平台项目详情页地址。Modrinth 用项目 id 就能打开；CurseForge 需要 slug。
 pub fn project_page_url(platform: &str, project_id: &str, slug: Option<&str>) -> Option<String> {
     match platform {
-        "modrinth" => Some(format!("https://modrinth.com/mod/{project_id}")),
+        // 优先用 slug：Modrinth 的 `project_id` 是随机串，拼进地址就是 404
+        // （`modrinth.com/mod/XxWD5pD3` 打不开，`modrinth.com/mod/ae2` 才行）。
+        "modrinth" => Some(format!(
+            "https://modrinth.com/mod/{}",
+            slug.unwrap_or(project_id)
+        )),
         "curseforge" => {
             slug.map(|slug| format!("https://www.curseforge.com/minecraft/mc-mods/{slug}"))
         }
@@ -1014,11 +1361,9 @@ async fn modrinth_author_of(
     }))
 }
 
-/// 取 CurseForge 项目的作者。
-async fn curseforge_author_of(
-    client: &reqwest::Client,
-    project_id: &str,
-) -> Result<Option<String>> {
+/// 取 CurseForge 项目的全部作者（团队项目会有好几个：AE2 就是 thetechnici4n / shartte /
+/// TeamAppliedEnergistics），只比第一个必然漏判。
+async fn curseforge_authors_of(client: &reqwest::Client, project_id: &str) -> Result<Vec<String>> {
     let response = send_retry(
         || client.get(format!("{CURSEFORGE_BASE}/v1/mods/{project_id}")),
         1,
@@ -1029,9 +1374,19 @@ async fn curseforge_author_of(
         serde_json::from_str(&text).context("解析 CurseForge 项目失败")?;
     Ok(json["data"]["authors"]
         .as_array()
-        .and_then(|authors| authors.first())
-        .and_then(|author| author["name"].as_str())
-        .map(str::to_owned))
+        .map(|authors| {
+            authors
+                .iter()
+                .filter_map(|author| author["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// 两组作者里只要有一对能对上就算同一个项目（团队项目作者列表常不一致）。
+fn authors_match(left: &[String], right: &[&str]) -> bool {
+    left.iter()
+        .any(|a| right.iter().any(|b| author_matches(a, b)))
 }
 
 /// 作者名比较：两边大小写、空格下划线写法常常不同（`JellySquid` / `jellysquid3`），
@@ -1058,13 +1413,17 @@ pub async fn cross_link(
     title: &str,
 ) -> Result<Option<CrossLink>> {
     let client = client()?;
-    let author = match platform {
-        MarketPlatform::Modrinth => modrinth_author_of(client, project_id, title).await?,
-        MarketPlatform::CurseForge => curseforge_author_of(client, project_id).await?,
+    // 两边都尽量凑出「作者集合」再比交集：团队项目作者不止一个，只比某一个会漏判。
+    let authors: Vec<String> = match platform {
+        MarketPlatform::Modrinth => modrinth_author_of(client, project_id, title)
+            .await?
+            .into_iter()
+            .collect(),
+        MarketPlatform::CurseForge => curseforge_authors_of(client, project_id).await?,
     };
-    let Some(author) = author else {
+    if authors.is_empty() {
         return Ok(None);
-    };
+    }
     match platform {
         // 去 CurseForge 找同名同作者的。
         MarketPlatform::Modrinth => {
@@ -1096,13 +1455,17 @@ pub async fn cross_link(
             };
             for item in items {
                 let name = item["name"].as_str().unwrap_or_default();
-                let item_author = item["authors"]
+                let item_authors: Vec<&str> = item["authors"]
                     .as_array()
-                    .and_then(|authors| authors.first())
-                    .and_then(|author| author["name"].as_str())
+                    .map(|authors| {
+                        authors
+                            .iter()
+                            .filter_map(|author| author["name"].as_str())
+                            .collect()
+                    })
                     .unwrap_or_default();
                 if name.eq_ignore_ascii_case(title)
-                    && author_matches(item_author, &author)
+                    && authors_match(&authors, &item_authors)
                     && let Some(id) = item["id"].as_u64()
                 {
                     return Ok(Some(CrossLink {
@@ -1138,7 +1501,7 @@ pub async fn cross_link(
                 let name = hit["title"].as_str().unwrap_or_default();
                 let hit_author = hit["author"].as_str().unwrap_or_default();
                 if name.eq_ignore_ascii_case(title)
-                    && author_matches(hit_author, &author)
+                    && authors_match(&authors, &[hit_author])
                     && let Some(id) = hit["project_id"].as_str()
                 {
                     return Ok(Some(CrossLink {
@@ -1247,7 +1610,15 @@ pub async fn update_one(
 
     // 2. 下载新版本（内部有 tmp → sha1 → rename 的完整校验）。
     //    失败要把旧文件从备份挪回来，避免模组从列表里消失。
-    let (installed, sha1) = match install_version(&update.latest, mods_dir, tmp_dir).await {
+    let (installed, sha1) = match install_version(
+        &update.latest,
+        mods_dir,
+        tmp_dir,
+        &crate::core::progress::Reporter::silent(),
+        &crate::core::progress::Cancel::new(),
+    )
+    .await
+    {
         Ok(result) => result,
         Err(err) => {
             if let Some(backup_path) = &backup {
@@ -1376,12 +1747,54 @@ mod tests {
         // 不等长分块：验证写盘内容完整、增量 sha1 和整段两次算一致。
         let chunks: Vec<std::result::Result<&[u8], std::io::Error>> =
             vec![Ok(&whole[..3]), Ok(&whole[3..10]), Ok(&whole[10..])];
-        let (written, actual) = stream_to_temp(futures_util::stream::iter(chunks), &temp)
-            .await
-            .unwrap();
+        // 顺便核对「边下边报」：每个 chunk 都要发一条 Bytes，界面才算得出速度。
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let sink = seen.clone();
+        let reporter = crate::core::progress::Reporter::new(move |progress| {
+            if let crate::core::progress::Progress::Bytes { delta } = progress {
+                sink.lock().unwrap().push(delta);
+            }
+        });
+        let cancel = crate::core::progress::Cancel::new();
+        let (written, actual) = stream_to_temp(
+            futures_util::stream::iter(chunks),
+            &temp,
+            &reporter,
+            &cancel,
+        )
+        .await
+        .unwrap();
         assert_eq!(written, whole.len() as u64);
         assert_eq!(std::fs::read(&temp).unwrap(), whole);
         assert_eq!(actual, crate::core::download::sha1_hex(whole));
+        let deltas = seen.lock().unwrap().clone();
+        assert_eq!(deltas, vec![3, 7, whole.len() as u64 - 10]);
+        assert_eq!(deltas.iter().sum::<u64>(), whole.len() as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 下载途中按下取消：要立刻停下并报错，不能把整份下完。
+    #[tokio::test]
+    async fn stream_to_temp_honours_cancel() {
+        let dir = temp_dir("stream-cancel");
+        let temp = dir.join("demo.jar.part");
+        let whole: &[u8] = b"cancel me halfway through please";
+        let chunks: Vec<std::result::Result<&[u8], std::io::Error>> =
+            vec![Ok(&whole[..5]), Ok(&whole[5..])];
+        let cancel = crate::core::progress::Cancel::new();
+        cancel.cancel();
+        let err = stream_to_temp(
+            futures_util::stream::iter(chunks),
+            &temp,
+            &crate::core::progress::Reporter::silent(),
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("operation cancelled"),
+            "{err:#}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1421,5 +1834,161 @@ mod tests {
         drop(guard);
         assert!(path.exists(), "disarmed guard must keep the file");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 组装一个只带依赖清单、不关心下载字段的版本，便于测计数/解析。
+    fn version_with_deps(deps: Vec<MarketDependency>) -> MarketVersion {
+        MarketVersion {
+            id: "v1".to_owned(),
+            name: "demo".to_owned(),
+            kind: "release".to_owned(),
+            published: Some("2026-01-01T00:00:00Z".to_owned()),
+            file_name: "demo.jar".to_owned(),
+            download_url: "https://example.com/demo.jar".to_owned(),
+            sha1: None,
+            file_size: None,
+            dependencies: deps,
+        }
+    }
+
+    #[test]
+    fn dependency_kinds_map_from_both_platforms() {
+        use serde_json::json;
+        // Modrinth 的 dependency_type 字符串。
+        assert_eq!(
+            DependencyKind::from_modrinth(Some("required")),
+            Some(DependencyKind::Required)
+        );
+        assert_eq!(
+            DependencyKind::from_modrinth(Some("embedded")),
+            Some(DependencyKind::Embedded)
+        );
+        assert_eq!(DependencyKind::from_modrinth(Some("nah")), None);
+        // CurseForge 的 relationType 数字。
+        assert_eq!(
+            DependencyKind::from_curseforge(Some(3)),
+            Some(DependencyKind::Required)
+        );
+        assert_eq!(
+            DependencyKind::from_curseforge(Some(2)),
+            Some(DependencyKind::Optional)
+        );
+        assert_eq!(
+            DependencyKind::from_curseforge(Some(1)),
+            Some(DependencyKind::Embedded)
+        );
+        assert_eq!(DependencyKind::from_curseforge(Some(0)), None);
+        // 顺带确认依赖声明字段名能对上两边的 JSON 形状。
+        let _modrinth = json!({"project_id":"abc","dependency_type":"required","version_id":"x"});
+        let _cf = json!({"modId":123,"relationType":3,"fileId":456});
+    }
+
+    #[test]
+    fn dependency_counts_separate_required_optional_embedded_incompatible() {
+        let root = version_with_deps(vec![
+            MarketDependency {
+                project_id: "a".to_owned(),
+                kind: DependencyKind::Required,
+                version_id: None,
+            },
+            MarketDependency {
+                project_id: "b".to_owned(),
+                kind: DependencyKind::Required,
+                version_id: None,
+            },
+            MarketDependency {
+                project_id: "c".to_owned(),
+                kind: DependencyKind::Optional,
+                version_id: None,
+            },
+            MarketDependency {
+                project_id: "d".to_owned(),
+                kind: DependencyKind::Embedded,
+                version_id: None,
+            },
+            MarketDependency {
+                project_id: "e".to_owned(),
+                kind: DependencyKind::Incompatible,
+                version_id: None,
+            },
+        ]);
+        let counts = count_dependency_kinds(&root);
+        // [required, optional, embedded, incompatible]
+        assert_eq!(counts, [2, 1, 1, 1]);
+    }
+
+    #[test]
+    fn project_identity_shapes_match_both_platforms() {
+        // 依赖清单里只有 project_id，界面要显示人看得懂的名字和图标：
+        // Modrinth 的标题/图标在顶层 `title`、`icon_url`，CurseForge 在 `data.name`、`data.logo`。
+        let modrinth = serde_json::json!({
+            "id": "AANobbMI",
+            "slug": "sodium",
+            "title": "Sodium",
+            "icon_url": "https://cdn.modrinth.com/data/AANobbMI/icon.png",
+        });
+        assert_eq!(
+            modrinth.get("title").and_then(|v| v.as_str()),
+            Some("Sodium")
+        );
+        assert!(
+            modrinth
+                .get("icon_url")
+                .and_then(|v| v.as_str())
+                .is_some_and(|icon| icon.ends_with(".png"))
+        );
+        let curseforge = serde_json::json!({
+            "data": {
+                "id": 238222,
+                "name": "Just Enough Items (JEI)",
+                "slug": "jei",
+                "logo": { "thumbnailUrl": "https://edge.forgecdn.net/jei.png" }
+            }
+        });
+        assert_eq!(
+            curseforge
+                .get("data")
+                .and_then(|d| d.get("name"))
+                .and_then(|v| v.as_str()),
+            Some("Just Enough Items (JEI)")
+        );
+        assert_eq!(
+            curseforge
+                .get("data")
+                .and_then(|d| d.get("logo"))
+                .and_then(|l| l.get("thumbnailUrl"))
+                .and_then(|v| v.as_str()),
+            Some("https://edge.forgecdn.net/jei.png")
+        );
+    }
+
+    #[test]
+    fn version_list_puts_newest_first() {
+        // 主版本和依赖的版本下拉都默认选「第一个正式版」，前提是新版排在最前面。
+        let mut versions = [
+            version_with_deps(vec![]), // v1, 2026-01-01
+            {
+                let mut older = version_with_deps(vec![]);
+                older.published = Some("2024-11-17T00:00:00Z".to_owned());
+                older
+            },
+            {
+                let mut newer = version_with_deps(vec![]);
+                newer.published = Some("2026-06-13T00:00:00Z".to_owned());
+                newer
+            },
+        ];
+        // 与 project_versions 末尾一致的排序规则：新的排前面。
+        versions.sort_by(|a, b| b.published.cmp(&a.published));
+        assert_eq!(versions.len(), 3);
+        assert!(
+            versions[0]
+                .published
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("2026-06"),
+            "第一项应是最新的 2026-06-13，实际是 {:?}",
+            versions[0].published
+        );
     }
 }

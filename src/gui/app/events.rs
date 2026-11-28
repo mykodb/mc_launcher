@@ -42,6 +42,13 @@ impl GuiApp {
                         task.ended = Some(Instant::now());
                     }
                 }
+                Event::Cancelled(id) => {
+                    if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
+                        task.state = TaskState::Cancelled;
+                        task.ended = Some(Instant::now());
+                        task.detail = "已取消".to_owned();
+                    }
+                }
                 Event::Failed(id, message) => {
                     if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
                         task.state = TaskState::Failed;
@@ -115,18 +122,94 @@ impl GuiApp {
                     }
                 }
                 Event::MarketProjectVersions { request, versions } => {
+                    let default_selected = {
+                        let Some(install) = &mut self.market_install else {
+                            continue;
+                        };
+                        if install.request != request {
+                            continue;
+                        }
+                        install.loading = false;
+                        let selected = versions
+                            .iter()
+                            .position(|version| version.kind == "release")
+                            .or(if versions.is_empty() { None } else { Some(0) });
+                        install.selected = selected;
+                        install.versions = versions;
+                        selected
+                    };
+                    // 弹层打开时默认已选中最新版：顺手把主版本的依赖清单带出来。
+                    if let Some(index) = default_selected {
+                        self.on_market_version_picked(index);
+                    }
+                }
+                Event::MarketDepIdentity {
+                    request,
+                    project_id,
+                    title,
+                    icon_url,
+                    ..
+                } => {
+                    // 名字比版本列表先到很常见：卡片从「依赖 #xxxx」立刻换成真名。
+                    if let Some(dep) = self.market_install.as_mut().and_then(|install| {
+                        install
+                            .deps
+                            .iter_mut()
+                            .find(|dep| dep.project_id == project_id)
+                    }) {
+                        if dep.title_request != Some(request) {
+                            continue;
+                        }
+                        dep.title_request = None;
+                        if !title.is_empty() {
+                            // 批次对不上（用户换了主版本）时名字仍可用：同平台同一项目，
+                            // 版本只是在另一个主版本下挑。
+                            dep.title = title;
+                            dep.titled = true;
+                        }
+                        dep.icon_url = icon_url;
+                    }
+                }
+                Event::MarketDepVersions {
+                    request,
+                    dep_request,
+                    project_id,
+                    versions,
+                } => {
                     let Some(install) = &mut self.market_install else {
                         continue;
                     };
-                    if install.request != request {
+                    if install.deps_request != dep_request || install.installing {
                         continue;
                     }
-                    install.loading = false;
-                    install.selected = versions
-                        .iter()
-                        .position(|version| version.kind == "release")
-                        .or(if versions.is_empty() { None } else { Some(0) });
-                    install.versions = versions;
+                    if let Some(dep) = install
+                        .deps
+                        .iter_mut()
+                        .find(|dep| dep.project_id == project_id && dep.request == request)
+                    {
+                        dep.loading = false;
+                        if dep.installed {
+                            continue;
+                        }
+                        let selected = versions
+                            .iter()
+                            .position(|version| version.kind == "release")
+                            .or(if versions.is_empty() { None } else { Some(0) });
+                        dep.versions = versions;
+                        dep.selected = selected;
+                    }
+                    // 版本列表到了才知道这条依赖自己的子依赖：勾着的立刻展开一层。
+                    if let Some(dep) = self
+                        .market_install
+                        .as_ref()
+                        .and_then(|install| {
+                            install.deps.iter().find(|dep| dep.project_id == project_id)
+                        })
+                        .cloned()
+                        && dep.including
+                    {
+                        self.expand_dep_children(&project_id);
+                    }
                 }
                 Event::MarketCrossLink { request, key, link } => {
                     if request == 0 {
@@ -148,8 +231,52 @@ impl GuiApp {
                     }
                     let _ = relations.save(&instance_dir);
                     if let Some(entry) = self.market_installed.get_mut(&key) {
-                        entry.cross = link;
+                        entry.cross = link.clone();
                         entry.cross_checked = true;
+                    }
+                    // 弹层里等着的依赖：对应关系一查到就挂上。除了用来标「另见 X」，
+                    // 还要判断对方平台是不是**已经装过**——装过的话这条依赖就是同一个
+                    // 模组，不该再给一次安装机会。
+                    let mods_dir = instance_dir.join("mods");
+                    let cross_installed = link.as_ref().and_then(|cross| {
+                        let platform = crate::core::market::MarketPlatform::parse(&cross.platform)?;
+                        let cross_key =
+                            crate::core::relations::project_key(platform, &cross.project_id);
+                        self.market_installed
+                            .get(&cross_key)
+                            .filter(|entry| {
+                                mods_dir.join(&entry.file_name).exists()
+                                    || mods_dir
+                                        .join(format!(
+                                            "{}{}",
+                                            entry.file_name,
+                                            crate::core::mods::DISABLED_SUFFIX
+                                        ))
+                                        .exists()
+                            })
+                            .cloned()
+                    });
+                    if let Some(install) = self.market_install.as_mut() {
+                        for dep in install.deps.iter_mut() {
+                            if crate::core::relations::project_key(
+                                install.platform,
+                                &dep.project_id,
+                            ) != key
+                            {
+                                continue;
+                            }
+                            dep.cross = link.clone();
+                            if let Some(entry) = &cross_installed {
+                                dep.installed = true;
+                                dep.including = false;
+                                dep.cross_installed = Some(entry.clone());
+                                // 借对方的标题先顶上，仍保持「未确认名字」，让身份查询继续把它补成
+                                // 本平台项目的正式名称（缓存里的名字可能为空或不是这次要显示的）。
+                                if dep.title.starts_with("依赖 #") && !entry.title.is_empty() {
+                                    dep.title = entry.title.clone();
+                                }
+                            }
+                        }
                     }
                 }
                 Event::MarketProjectUrl { request, key, url } => {
@@ -174,17 +301,42 @@ impl GuiApp {
                         entry.url = url;
                     }
                 }
-                Event::MarketInstallDone { request, file_name } => {
+                Event::MarketInstallDone {
+                    request,
+                    file_names,
+                    installed_projects,
+                    attempted_projects,
+                } => {
                     // 下载在后台进行，弹层可以被提前关掉；结果仍要落地提示和刷新。
                     if self.market_install.as_ref().map(|install| install.request) == Some(request)
                     {
                         self.market_install = None;
                     }
+                    // 刚装上的项目：本地立刻标成「已安装」，并补查一次跨平台对应。
+                    // 关系缓存要等下一次 backfill 才补全，这中间市场卡片 / 依赖列表
+                    // 会误以为「没装」，所以这里先记下（`installed` 字段）再让后台补齐。
+                    for (platform, project_id) in installed_projects {
+                        self.remember_installed_project(platform, &project_id);
+                    }
+                    // 本次尝试过的项目全部摘掉「正在安装」：装上的随即变「已安装」，
+                    // 没装上的（依赖跳过了 / 后半截失败）回到可再装的样子。
+                    for (platform, project_id) in &attempted_projects {
+                        self.market_install_finished(*platform, std::slice::from_ref(project_id));
+                    }
+                    // 完成提示由后台随任务一起发（任务面板里也能看到），这里只负责刷新。
+                    let _ = file_names;
                     self.reload_relations();
-                    self.notify(format!("已安装 {file_name}"));
                     self.rescan_mods();
                 }
-                Event::MarketInstallFailed { request, message } => {
+                Event::MarketInstallFailed {
+                    request,
+                    message,
+                    attempted_projects,
+                } => {
+                    // 不管弹层还在不在，这次尝试过的项目都不再是「正在安装」了。
+                    for (platform, project_id) in &attempted_projects {
+                        self.market_install_finished(*platform, std::slice::from_ref(project_id));
+                    }
                     if let Some(install) = &mut self.market_install
                         && install.request == request
                     {
@@ -265,11 +417,19 @@ impl GuiApp {
                     self.notify(format!("更新完成：成功 {done} / 失败 {failed}"));
                 }
                 Event::MarketVersionsFailed { request, message } => {
-                    if let Some(install) = &mut self.market_install
-                        && install.request == request
-                    {
-                        install.loading = false;
-                        install.error = Some(message);
+                    // 可能是主版本列表失败，也可能是某条依赖的版本列表失败。
+                    if let Some(install) = &mut self.market_install {
+                        if install.request == request {
+                            install.loading = false;
+                            install.error = Some(message.clone());
+                        } else if let Some(dep) = install
+                            .deps
+                            .iter_mut()
+                            .find(|dep| dep.request == request && !dep.installed)
+                        {
+                            dep.loading = false;
+                            dep.error = Some(message.clone());
+                        }
                     }
                 }
                 Event::MarketIcon { key, ok } => {

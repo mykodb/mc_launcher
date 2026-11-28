@@ -7,10 +7,12 @@ pub(super) fn mods_page(app: &mut GuiApp, ui: &mut egui::Ui, instance: &Instance
     let palette = app.palette;
     ui.horizontal(|ui| {
         if tab_button(ui, palette, "已安装", app.mods_tab == ModsTab::Installed).clicked() {
+            eprintln!("DBG click 已安装");
             app.mods_tab = ModsTab::Installed;
         }
         ui.add_space(theme::SPACE_2);
         if tab_button(ui, palette, "下载", app.mods_tab == ModsTab::Download).clicked() {
+            eprintln!("DBG click 下载");
             app.mods_tab = ModsTab::Download;
         }
     });
@@ -34,6 +36,13 @@ pub(super) struct ModRow {
     pub(super) version: Option<String>,
     /// mod id（只用来归组重复项，不显示）。
     pub(super) mod_id: Option<String>,
+    /// 识别出的平台项目 id（Modrinth 是 slug 样的串、CurseForge 是数字），
+    /// 用来判断「同一模组从两个平台各装了一份」。
+    pub(super) project_id: Option<String>,
+    /// 识别出的项目来自哪个平台：`modrinth` / `curseforge`；没识别出来就是 `None`。
+    pub(super) source_platform: Option<String>,
+    /// `platform:project_id`，用于识别后再查一次跨平台对应。
+    pub(super) project_key: Option<String>,
     /// 平台名，排在最后一列；带 `url` 的可点击。
     pub(super) links: Vec<RowPart>,
     pub(super) icon: Option<egui::TextureHandle>,
@@ -196,6 +205,10 @@ pub(super) fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
                     subtitle,
                     version: version_text,
                     mod_id: mod_id_map,
+                    project_id: source.map(|identity| identity.project_id.clone()),
+                    source_platform: source.map(|identity| identity.source.clone()),
+                    project_key: source
+                        .map(|identity| format!("{}:{}", identity.source, identity.project_id)),
                     links,
                     icon: scan.icons.get(&entry.name).and_then(|icon| icon.clone()),
                 }
@@ -364,7 +377,77 @@ pub(super) fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
         .into_values()
         .filter(|members| members.len() > 1)
         .collect();
+    // 跨平台同一模组：两个平台的项目 id 长得完全不一样（`AANobbMI` vs `394468`），
+    // 光比 mod id 发现不了「Modrinth 装了一份、CurseForge 又装了一份」——而这两份
+    // 在启动时会互相冲突。按文件名归一化（去掉版本号/加载器后缀）把它们归成一组。
+    let mut by_file_stem: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        if !row.enabled || row.project_id.is_none() {
+            continue;
+        }
+        by_file_stem
+            .entry(crate::core::relations::file_stem_key(&row.name))
+            .or_default()
+            .push(index);
+    }
+    let already: HashSet<usize> = duplicate_groups.iter().flatten().copied().collect();
+    for members in by_file_stem.into_values() {
+        if members.len() < 2 {
+            continue;
+        }
+        // 必须真的来自两个**不同的平台**：同一个平台的两个版本（旧版没删）是
+        // 常规的「重复」，而不同平台的同名文件才是跨平台撞车。
+        let platforms: HashSet<&str> = members
+            .iter()
+            .filter_map(|index| rows[*index].source_platform.as_deref())
+            .collect();
+        if platforms.len() < 2 {
+            continue;
+        }
+        let fresh: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|index| !already.contains(index))
+            .collect();
+        if fresh.len() > 1 {
+            duplicate_groups.push(fresh);
+        }
+    }
     duplicate_groups.sort_by_key(|members| members[0]);
+    // 跨平台归组依赖 `entry.cross`，而它是逐条异步查的、还可能因为早期「只比首位作者」
+    // 被错误地标成 cross_checked=true。这里把「还没交叉核对过的项目」重新排进队列，
+    // 让后台按新规则再查一遍（`market_cross_pending` 去重，不会刷屏）。
+    for row in &rows {
+        let (Some(key), Some(platform)) = (row.project_key.as_ref(), row.source_platform.as_ref())
+        else {
+            continue;
+        };
+        // 只挑「已经查过、但没查到对应」的：可能是旧规则（只比首位作者）漏判。
+        // 没查过的交给 `request_cross_links` 正常排队；查到了的不用再查。
+        let needs_recheck = app
+            .market_installed
+            .get(key)
+            .is_some_and(|entry| entry.cross_checked && entry.cross.is_none())
+            && !app.market_cross_pending.contains(key)
+            && !app.cross_recheck_sent.contains_key(key);
+        if !needs_recheck {
+            continue;
+        }
+        app.cross_recheck_sent.insert(key.clone(), true);
+        app.market_cross_pending.insert(key.clone());
+        app.market_cross_request = app.market_cross_request.wrapping_add(1);
+        if let Some(platform) = crate::core::market::MarketPlatform::parse(platform) {
+            app.bridge
+                .send(crate::gui::events::Command::MarketCrossLink {
+                    request: app.market_cross_request,
+                    key: key.clone(),
+                    platform,
+                    project_id: row.project_id.clone().unwrap_or_default(),
+                    title: row.title.clone(),
+                });
+        }
+    }
     app.mods_duplicates = duplicate_groups
         .iter()
         .map(|members| {

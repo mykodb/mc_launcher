@@ -18,7 +18,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::core::launch::GameProcess;
 use crate::core::meta;
 use crate::core::modpack;
-use crate::core::progress::{Cancel, Reporter};
+use crate::core::progress::{Cancel, Progress, Reporter, Stage};
 use crate::core::{auth, download, instance, launch, loader, loader_cache, lock};
 use crate::{Config, Paths};
 
@@ -299,6 +299,7 @@ async fn worker(
             Command::RelationsBackfill {
                 instance_dir,
                 files,
+                stale,
             } => {
                 let emitter = emitter.clone();
                 let paths = paths.clone();
@@ -320,7 +321,7 @@ async fn worker(
                     // sha1 要读整份 jar，别占着 tokio 的异步线程，丢给阻塞线程池。
                     let cache_dir = paths.cache_dir();
                     let added = tokio::task::spawn_blocking(move || {
-                        relations_backfill(&instance_dir, &cache_dir, files)
+                        relations_backfill(&instance_dir, &cache_dir, files, stale)
                     })
                     .await
                     .unwrap_or_else(|err| {
@@ -550,6 +551,7 @@ async fn worker(
             Command::DeleteMods {
                 instance,
                 dir,
+                instance_dir,
                 keys,
             } => {
                 let emitter = emitter.clone();
@@ -568,6 +570,19 @@ async fn worker(
                         }
                     };
                     let outcome = crate::core::mods::remove_many(&dir, &keys);
+                    // 删成功的文件要同步摘掉关系缓存里的记录，否则市场卡片会一直显示
+                    // 「已安装」（`by_project()` 还认这个项目，但 mods/ 里已经没有文件）。
+                    let removed: Vec<String> = keys
+                        .iter()
+                        .filter(|key| !outcome.failed.iter().any(|(name, _)| name == *key))
+                        .cloned()
+                        .collect();
+                    if !removed.is_empty() {
+                        let mut relations = crate::core::relations::Relations::load(&instance_dir);
+                        if relations.remove_file_names(&removed) > 0 {
+                            let _ = relations.save(&instance_dir);
+                        }
+                    }
                     emitter.send(Event::ModsChanged {
                         verb: "删除",
                         done: outcome.done,
@@ -769,6 +784,72 @@ async fn worker(
                     }
                 });
             }
+            Command::MarketDepVersions {
+                request,
+                dep_request,
+                project_id,
+                platform,
+                game_version,
+                loader,
+            } => {
+                let emitter = emitter.clone();
+                tokio::spawn(async move {
+                    let request_timeout = std::time::Duration::from_secs(45);
+                    let versions = tokio::time::timeout(
+                        request_timeout,
+                        crate::core::market::project_versions(
+                            platform,
+                            &project_id,
+                            &game_version,
+                            loader,
+                        ),
+                    )
+                    .await;
+                    match versions {
+                        Ok(Ok(versions)) => emitter.send(Event::MarketDepVersions {
+                            request,
+                            dep_request,
+                            project_id,
+                            versions,
+                        }),
+                        Ok(Err(err)) => emitter.send(Event::MarketVersionsFailed {
+                            request,
+                            message: format!("{err:#}"),
+                        }),
+                        Err(_) => emitter.send(Event::MarketVersionsFailed {
+                            request,
+                            message: "获取依赖版本超时，点重试再试一次。".to_owned(),
+                        }),
+                    }
+                });
+            }
+            Command::MarketDepIdentity {
+                request,
+                dep_request,
+                project_id,
+                platform,
+            } => {
+                let emitter = emitter.clone();
+                tokio::spawn(async move {
+                    // 名称/图标只是展示用，拿不到就不发事件，卡片保持占位，不影响安装。
+                    if let Some(identity) = tokio::time::timeout(
+                        std::time::Duration::from_secs(20),
+                        crate::core::market::project_identity(platform, &project_id),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    {
+                        emitter.send(Event::MarketDepIdentity {
+                            request,
+                            dep_request,
+                            project_id,
+                            title: identity.title,
+                            icon_url: identity.icon_url,
+                        });
+                    }
+                });
+            }
             Command::MarketCrossLink {
                 request,
                 key,
@@ -805,8 +886,11 @@ async fn worker(
                 });
             }
             Command::MarketInstall {
+                task,
                 request,
                 version,
+                chosen,
+                skipped,
                 dir,
                 instance_dir,
                 platform,
@@ -815,7 +899,28 @@ async fn worker(
             } => {
                 let emitter = emitter.clone();
                 let paths = paths.clone();
+                let cancels = cancels.clone();
                 tokio::spawn(async move {
+                    emitter.state(task, TaskState::Running);
+                    // 这次尝试装的全部项目（主件 + 依赖）：失败 / 取消时也要把界面上
+                    // 的「正在安装」摘干净，所以在 `all` 被消耗前先算一份。
+                    let mut attempted_projects: Vec<(crate::core::market::MarketPlatform, String)> =
+                        vec![(platform, project_id.clone())];
+                    for (dep_project, _) in &chosen {
+                        attempted_projects.push((platform, dep_project.clone()));
+                    }
+                    // 登记取消令牌：任务面板的「取消」在文件之间生效（单个文件下载不可中断）。
+                    let cancel = Cancel::new();
+                    cancels.lock().await.insert(task, cancel.clone());
+                    // 逐块字节进度直接灌给任务面板（速度、剩余时间由界面自己算）。
+                    // 只转发 Bytes：FileStart 由下面按「文件 + Content-Length」发，
+                    // 才能让任务知道当前这个文件下到哪儿了（进度条按字节推进）。
+                    let sink = emitter.clone();
+                    let mod_reporter = Reporter::new(move |progress| {
+                        if matches!(progress, Progress::Bytes { .. }) {
+                            sink.send(Event::Progress(task, progress));
+                        }
+                    });
                     // 实例名就是实例目录名（实例按名字落在 `instances/<name>/`）。
                     let instance = instance_dir
                         .file_name()
@@ -826,44 +931,160 @@ async fn worker(
                     let _guard = match lock::acquire(&paths, &format!("mods {instance}")).await {
                         Ok(guard) => guard,
                         Err(err) => {
+                            let message = err.to_string();
+                            cancels.lock().await.remove(&task);
                             emitter.send(Event::MarketInstallFailed {
                                 request,
-                                message: err.to_string(),
+                                message: message.clone(),
+                                attempted_projects: attempted_projects.clone(),
                             });
+                            emitter.send(Event::Failed(task, message));
                             return;
                         }
                     };
                     let tmp_dir = instance_dir.join(".mc_launcher").join("tmp");
-                    match crate::core::market::install_version(&version, &dir, &tmp_dir).await {
-                        Ok((path, sha1)) => {
-                            let file_name = path
-                                .file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            // 文件已验证落盘，才把「本地文件 ↔ 平台版本」关系写进实例缓存。
-                            let mut relations =
-                                crate::core::relations::Relations::load(&instance_dir);
-                            relations.record(crate::core::relations::RelationEntry {
-                                platform: crate::core::relations::platform_key(platform).to_owned(),
-                                project_id,
-                                version_id: version.id.clone(),
-                                version_name: version.name.clone(),
-                                title,
-                                file_name: file_name.clone(),
-                                sha1,
-                                dependencies: Vec::new(),
-                                cross: None,
-                                cross_checked: false,
-                                url: None,
-                            });
-                            let _ = relations.save(&instance_dir);
-                            emitter.send(Event::MarketInstallDone { request, file_name });
-                        }
-                        Err(err) => emitter.send(Event::MarketInstallFailed {
-                            request,
-                            message: format!("{err:#}"),
-                        }),
+                    // 这次要装的文件 = **主件 + 玩家在弹层里勾选的依赖**，不多不少。
+                    //
+                    // 不再展开「依赖的依赖」：弹层上没列出来的东西，安装时就不该多出来。
+                    // 勾选与实装必须是同一份清单。
+                    // 主件在前，依赖按弹层里的顺序跟在后面。
+                    let mut all: Vec<(String, crate::core::market::MarketVersion)> = Vec::new();
+                    all.push((project_id, *version));
+                    for (dep_project, dep_version) in chosen {
+                        all.push((dep_project, *dep_version));
                     }
+                    // 玩家明确跳过的项目（包括「必须」依赖）一律不装：勾选说了算。
+                    // 它们本来就不在 `chosen` 里，这里再兜一次，万一被塞进来也不下载。
+                    all.retain(|(dep_project, _)| {
+                        !skipped.iter().any(|skipped| skipped == dep_project)
+                    });
+
+                    // 装的文件数就是清单长度：发一次 Files 阶段，进度条的分母是准的。
+                    let total_files = all.len();
+                    emitter.send(Event::Progress(
+                        task,
+                        Progress::StageStart {
+                            stage: Stage::Files,
+                            total: total_files,
+                        },
+                    ));
+                    let mut relations = crate::core::relations::Relations::load(&instance_dir);
+                    let mut installed_names: Vec<String> = Vec::new();
+                    let mut installed_projects: Vec<(crate::core::market::MarketPlatform, String)> =
+                        Vec::new();
+                    for (order, (item_project, item)) in all.into_iter().enumerate() {
+                        // 取消在文件之间生效：正在下的那个文件会下完，后面的不再开始。
+                        if cancel.is_cancelled() {
+                            let _ = relations.save(&instance_dir);
+                            cancels.lock().await.remove(&task);
+                            emitter.send(Event::Cancelled(task));
+                            emitter.send(Event::MarketInstallFailed {
+                                request,
+                                message: "已取消安装".to_owned(),
+                                attempted_projects: attempted_projects.clone(),
+                            });
+                            return;
+                        }
+                        emitter.send(Event::Progress(
+                            task,
+                            Progress::FileStart {
+                                path: item.file_name.clone(),
+                                total_bytes: item.file_size,
+                            },
+                        ));
+                        match crate::core::market::install_version(
+                            &item,
+                            &dir,
+                            &tmp_dir,
+                            &mod_reporter,
+                            &cancel,
+                        )
+                        .await
+                        {
+                            Ok((path, sha1)) => {
+                                let file_name = path
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                // 主件带标题；依赖项标题回退用版本名占位。
+                                let entry_title = if order == 0 {
+                                    title.clone()
+                                } else {
+                                    item.name.clone()
+                                };
+                                relations.record(crate::core::relations::RelationEntry {
+                                    platform: crate::core::relations::platform_key(platform)
+                                        .to_owned(),
+                                    project_id: item_project.clone(),
+                                    version_id: item.id.clone(),
+                                    version_name: item.name.clone(),
+                                    title: entry_title,
+                                    file_name: file_name.clone(),
+                                    sha1,
+                                    dependencies: Vec::new(),
+                                    cross: None,
+                                    cross_checked: false,
+                                    url: None,
+                                });
+                                installed_names.push(file_name.clone());
+                                // 回报给界面的必须是**项目** id（`item.id` 是版本 id），
+                                // 否则界面上「刚安装」记到错误的键上，市场卡片还是显示未安装。
+                                installed_projects.push((platform, item_project.clone()));
+                                emitter.send(Event::Progress(
+                                    task,
+                                    Progress::FileDone {
+                                        path: file_name,
+                                        ok: true,
+                                        skipped: false,
+                                    },
+                                ));
+                            }
+                            Err(_) if cancel.is_cancelled() => {
+                                // 下载途中按了停止：半个文件已经被 TempGuard 清掉，
+                                // 这不是失败，报「已取消」，任务面板按取消收尾。
+                                let _ = relations.save(&instance_dir);
+                                cancels.lock().await.remove(&task);
+                                emitter.send(Event::Cancelled(task));
+                                emitter.send(Event::MarketInstallFailed {
+                                    request,
+                                    message: "已取消安装".to_owned(),
+                                    attempted_projects: attempted_projects.clone(),
+                                });
+                                return;
+                            }
+                            Err(err) => {
+                                // 某个文件装不上：已落盘的部分保留（下次重试会按已装跳过），
+                                // 只把失败原因报回界面，不再写坏本次的关系缓存。
+                                let _ = relations.save(&instance_dir);
+                                cancels.lock().await.remove(&task);
+                                let message =
+                                    format!("安装 {name} 失败：{err:#}", name = item.name);
+                                emitter.send(Event::MarketInstallFailed {
+                                    request,
+                                    message: message.clone(),
+                                    attempted_projects: attempted_projects.clone(),
+                                });
+                                emitter.send(Event::Failed(task, message));
+                                return;
+                            }
+                        }
+                    }
+                    let _ = relations.save(&instance_dir);
+                    cancels.lock().await.remove(&task);
+                    tracing::info!(count = installed_names.len(), "market install batch done");
+                    let count = installed_names.len();
+                    emitter.send(Event::MarketInstallDone {
+                        request,
+                        file_names: installed_names,
+                        installed_projects,
+                        attempted_projects,
+                    });
+                    emitter.state(task, TaskState::Succeeded);
+                    emitter.notice(if count > 1 {
+                        format!("已安装 {count} 个（含依赖）")
+                    } else {
+                        "安装完成".to_owned()
+                    });
                 });
             }
             Command::MarketSearch { request, query } => {
@@ -1535,9 +1756,14 @@ fn relations_backfill(
     instance_dir: &Path,
     cache_dir: &Path,
     files: Vec<(String, PathBuf)>,
+    stale: Vec<String>,
 ) -> usize {
     let mut relations = crate::core::relations::Relations::load(instance_dir);
     let mut changed = false;
+    // 文件已经不在 mods/ 里的记录顺手摘掉，让旧版本留下的陈旧条目自愈。
+    if !stale.is_empty() && relations.remove_file_names(&stale) > 0 {
+        changed = true;
+    }
     // 早期版本的跨平台记录没有存 CurseForge slug，标成「没查过」让后台重新匹配。
     for entry in relations.files.values_mut() {
         if entry.cross_checked
@@ -1622,7 +1848,7 @@ mod tests {
         std::fs::write(cache_mods.join(format!("{sha1}.json")), identity).unwrap();
 
         let files = vec![("foo.jar".to_owned(), jar.clone())];
-        assert_eq!(relations_backfill(&instance, &cache, files), 1);
+        assert_eq!(relations_backfill(&instance, &cache, files, Vec::new()), 1);
         let relations = crate::core::relations::Relations::load(&instance);
         let entry = relations.files.get(&sha1).expect("should be recorded");
         assert_eq!(entry.title, "Foo");
@@ -1632,7 +1858,12 @@ mod tests {
 
         // 已经记过的文件不会再算一遍 sha1、也不会重复写。
         assert_eq!(
-            relations_backfill(&instance, &cache, vec![("foo.jar".to_owned(), jar)]),
+            relations_backfill(
+                &instance,
+                &cache,
+                vec![("foo.jar".to_owned(), jar)],
+                Vec::new()
+            ),
             0
         );
         let _ = std::fs::remove_dir_all(root);

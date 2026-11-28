@@ -293,8 +293,13 @@ impl GuiApp {
                         self.mods_selected.remove(key);
                     }
                 }
+                // 关系缓存里对应的记录后台已摘掉，这里重读一次让市场卡片的
+                // 「已安装」立刻变回「安装」，不用等切页。
+                self.reload_relations();
             }
             _ => {
+                // 安装成功才清掉「失败重试」的上下文：任务面板里的重试按钮只对失败有效。
+                self.last_install = None;
                 // 安装落地的是新文件，直接整目录重扫一次即可。
                 self.rescan_mods();
                 return;
@@ -331,6 +336,7 @@ impl GuiApp {
         self.bridge.send(Command::DeleteMods {
             instance: instance.name.clone(),
             dir,
+            instance_dir: instance.dir(&self.paths),
             keys,
         });
     }

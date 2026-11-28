@@ -4,12 +4,13 @@ use eframe::egui;
 
 use super::super::GuiApp;
 use super::super::app::{progress_color, task_time_text, thin_progress};
-use super::super::events::TaskState;
+use super::super::events::{TaskId, TaskKind, TaskState};
 use super::super::tasks::format_size;
 use super::super::theme;
 
 pub fn show(app: &mut GuiApp, ui: &mut egui::Ui) {
     let palette = app.palette;
+    let full_error_task = app.task_error_expanded;
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("任务")
@@ -44,6 +45,10 @@ pub fn show(app: &mut GuiApp, ui: &mut egui::Ui) {
 
     let mut cancel = None;
     let mut open_log = None;
+    // 失败的市场安装可以一键重试（重新打开发安装弹层，记住上次选的版本和依赖）。
+    let mut retry_install = None;
+    // 正在展开「详情」的任务（一次只展开一个）。
+    let mut full_error: Option<TaskId> = full_error_task;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -158,11 +163,40 @@ pub fn show(app: &mut GuiApp, ui: &mut egui::Ui) {
                     }
                     if let Some(error) = &task.error {
                         ui.add_space(theme::SPACE_1);
-                        ui.label(
-                            egui::RichText::new(error)
-                                .size(theme::FONT_SMALL)
-                                .color(palette.danger),
-                        );
+                        // 原始错误可能是几百字的 reqwest 串（夹着文档链接），
+                        // 默认只显示一行，点开看全文，别把任务卡片撑成一面墙。
+                        let first_line = error.lines().next().unwrap_or_default();
+                        let show_full = full_error.as_ref().is_some_and(|id| *id == task.id);
+                        let text = if show_full {
+                            error.as_str()
+                        } else {
+                            first_line
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(text)
+                                    .size(theme::FONT_SMALL)
+                                    .color(palette.danger),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(error);
+                        ui.horizontal(|ui| {
+                            let label = if show_full { "收起详情" } else { "详情" };
+                            if theme::text_button(ui, palette, label).clicked() {
+                                full_error = if show_full { None } else { Some(task.id) };
+                            }
+                            // 市场安装失败可以一键重试（重开弹层并复原上次的版本/依赖）；
+                            // 其它任务（启动、导入整合包……）的去处各不相同，不在这里给。
+                            let can_retry = task.kind == TaskKind::InstallMods
+                                && app
+                                    .last_install
+                                    .as_ref()
+                                    .is_some_and(|retry| retry.task == task.id);
+                            if can_retry && theme::text_button(ui, palette, "重试").clicked() {
+                                retry_install = Some(task.id);
+                            }
+                        });
                     }
                 });
                 ui.add_space(theme::SPACE_2);
@@ -171,6 +205,12 @@ pub fn show(app: &mut GuiApp, ui: &mut egui::Ui) {
 
     if let Some(id) = cancel {
         app.cancel(id);
+    }
+    if full_error != full_error_task {
+        app.task_error_expanded = full_error;
+    }
+    if retry_install.is_some() {
+        app.retry_market_install();
     }
     if let Some(id) = open_log {
         app.log_task = Some(id);
@@ -182,8 +222,8 @@ pub fn show(app: &mut GuiApp, ui: &mut egui::Ui) {
 }
 
 /// 按像素宽度裁字，超长补省略号。egui 的 `TextWrapMode::Truncate` 在
-/// 横向布局里不会真的收窄，这里自己量。
-fn fit_text(
+/// 横向布局里不会真的收窄，这里自己量；其它面板（安装弹层的依赖卡片）也复用。
+pub fn fit_text(
     ui: &egui::Ui,
     text: &str,
     font: egui::FontId,

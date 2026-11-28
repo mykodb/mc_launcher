@@ -111,9 +111,57 @@ impl GuiApp {
             return;
         };
         let palette = self.palette;
+        // 这次安装的任务：有它在就显示真实进度（整批 + 当前文件的字节进度），
+        // 别只挂一句「正在下载」。克隆一份数据，后面还要改 self，不能借引用。
+        let live = state.task.and_then(|id| {
+            self.tasks
+                .iter()
+                .find(|task| task.id == id)
+                .map(|task| InstallLive {
+                    fraction: task.fraction(),
+                    state: task.state,
+                    current_file: task.current_file.clone(),
+                    file_done: task.file_done,
+                    file_total: task.file_total,
+                    attempt: task.attempt,
+                    stage: task.stage,
+                    error: task.error.clone(),
+                })
+        });
+        // 依赖卡片上的图标：名字拿到后才发请求，下载好的纹理从市场图标缓存里直接取。
+        let icons: std::collections::HashMap<String, egui::TextureHandle> = state
+            .deps
+            .iter()
+            .filter_map(|dep| {
+                let key = crate::core::relations::project_key(state.platform, &dep.project_id);
+                dep.icon_url.as_ref()?;
+                self.ensure_market_icon(&key, dep.icon_url.as_deref());
+                self.market_icons
+                    .get(&key)
+                    .map(|texture| (dep.project_id.clone(), texture.clone()))
+            })
+            .collect();
         let mut close = false;
         let mut confirm = false;
         let mut picked: Option<usize> = None;
+        // 依赖区交互：勾选/取消某个可选依赖、给某条依赖选版本。
+        let mut toggle_dep: Option<usize> = None;
+        // 「停止安装」要取消的任务 id。
+        let mut cancel_task: Option<TaskId> = None;
+        let mut pick_dep: Option<(usize, usize)> = None;
+        // ComboBox 内部用于 selectable_value 的占位（真正选中走 pick_dep）；每条依赖各一个，
+        // 初值对齐各自的当前选中，下拉里才会高亮对的行。
+        let mut dep_selected_placeholder: Vec<usize> = state
+            .deps
+            .iter()
+            .map(|dep| dep.selected.unwrap_or(0))
+            .collect();
+        // 主版本下拉同理：占位值，真正选中走 picked；初值对齐当前选中，下拉里才会高亮对的行。
+        let mut version_selected_placeholder: usize = state.selected.unwrap_or(0);
+        // 这层弹层正在安装时（`state.installing`），依赖行整行只读。
+        // 弹层在本次实现里点「安装」就关了，所以这里通常是 false；保留是为了
+        // 万一将来改回「弹层钉住显示进度」时，依赖行也不会被再点一次。
+        let installing = state.installing;
         egui::Modal::new(egui::Id::unique("market_install_dialog"))
             .frame(
                 egui::Frame::new()
@@ -148,10 +196,32 @@ impl GuiApp {
                 } else if state.versions.is_empty() {
                     theme::hint(ui, palette, "这个项目没有适配当前版本和加载器的文件。");
                 } else {
-                    egui::ScrollArea::vertical()
-                        .max_height(300.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
+                    // 主版本也是下拉，和下面每条依赖的版本选择保持一致；默认选中最新正式版。
+                    let label = state
+                        .selected
+                        .and_then(|index| state.versions.get(index))
+                        .map(|version| {
+                            let published = version
+                                .published
+                                .as_deref()
+                                .unwrap_or_default()
+                                .get(..10)
+                                .unwrap_or_default();
+                            if published.is_empty() {
+                                format!("{}  ·  {}", version.name, version.kind_label())
+                            } else {
+                                format!(
+                                    "{}  ·  {}  ·  {published}",
+                                    version.name,
+                                    version.kind_label()
+                                )
+                            }
+                        })
+                        .unwrap_or_else(|| "请选择版本".to_owned());
+                    egui::ComboBox::from_id_salt("market_install_version")
+                        .selected_text(egui::RichText::new(label).size(theme::FONT_BODY))
+                        .width(ui.available_width().min(520.0))
+                        .show_ui(ui, |ui| {
                             for (index, version) in state.versions.iter().enumerate() {
                                 let published = version
                                     .published
@@ -168,15 +238,15 @@ impl GuiApp {
                                         version.kind_label()
                                     )
                                 };
-                                if ui
-                                    .selectable_label(
-                                        state.selected == Some(index),
-                                        egui::RichText::new(text).size(theme::FONT_BODY),
-                                    )
-                                    .clicked()
-                                {
+                                ui.selectable_value(
+                                    &mut version_selected_placeholder,
+                                    index,
+                                    egui::RichText::new(text).size(theme::FONT_BODY),
+                                )
+                                .clicked()
+                                .then(|| {
                                     picked = Some(index);
-                                }
+                                });
                             }
                         });
                     if let Some(version) =
@@ -193,9 +263,58 @@ impl GuiApp {
                             &format!("将下载：{}  {size}", version.file_name),
                         );
                     }
-                    if state.installing {
+
+                    // 依赖清单：主版本选好后，把它声明的依赖（必须/可选）逐张卡片列出。
+                    // 卡片排成网格式的两列自适布局，长版本名也不会把弹层撑宽。
+                    if state.selected.is_some() && !state.deps.is_empty() {
+                        let required = state
+                            .deps
+                            .iter()
+                            .filter(|dep| dep.kind == crate::core::market::DependencyKind::Required)
+                            .count();
+                        let optional = state
+                            .deps
+                            .iter()
+                            .filter(|dep| dep.kind == crate::core::market::DependencyKind::Optional)
+                            .count();
+                        ui.add_space(theme::SPACE_3);
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "依赖（必须 {required} · 可选 {optional}）"
+                            ))
+                            .size(theme::FONT_BODY)
+                            .strong()
+                            .color(palette.text),
+                        );
                         ui.add_space(theme::SPACE_2);
-                        theme::hint(ui, palette, "正在下载并安装…");
+                        // 列表：每条依赖一行，所有行等宽对齐，版本下拉靠右收口。
+                        // （两列网格里长短卡片会被内容撑成不同宽度，看着像拼图。）
+                        for (dep_index, dep) in state.deps.iter().enumerate() {
+                            if dep_index > 0 {
+                                ui.add_space(theme::SPACE_2);
+                            }
+                            dependency_row(
+                                ui,
+                                palette,
+                                dep,
+                                dep_index,
+                                icons.get(&dep.project_id),
+                                installing,
+                                &mut dep_selected_placeholder,
+                                &mut toggle_dep,
+                                &mut pick_dep,
+                            );
+                        }
+                    }
+                    if state.installing {
+                        ui.add_space(theme::SPACE_3);
+                        ui.separator();
+                        ui.add_space(theme::SPACE_2);
+                        match &live {
+                            Some(live) => draw_install_progress(ui, palette, live),
+                            None => theme::hint(ui, palette, "正在下载并安装…"),
+                        }
                     }
                 }
 
@@ -208,14 +327,33 @@ impl GuiApp {
                     if theme::primary_button(ui, palette, "安装").clicked() && can_confirm {
                         confirm = true;
                     }
-                    if theme::secondary_button(ui, palette, "取消").clicked() {
+                    // 安装进行中：「取消」变成停止安装（在文件之间生效，已装部分保留）。
+                    if state.installing {
+                        if theme::secondary_button(ui, palette, "停止安装").clicked() {
+                            cancel_task = state.task;
+                        }
+                    } else if theme::secondary_button(ui, palette, "取消").clicked() {
                         close = true;
                     }
                 });
             });
 
         if let (Some(index), Some(state)) = (picked, self.market_install.as_mut()) {
-            state.selected = Some(index);
+            // 主版本换了：重建依赖列表并拉每个已选依赖的可用版本。
+            if state.selected != Some(index) {
+                state.selected = Some(index);
+                self.on_market_version_picked(index);
+            }
+        }
+        // 勾选 = 装不装，真值写回依赖树；取消勾选时连它的子依赖一起变成「不安装」。
+        if let Some(index) = toggle_dep {
+            self.toggle_dep_choice(index);
+        }
+        if let Some((dep_index, version_index)) = pick_dep {
+            self.pick_dep_version(dep_index, version_index);
+        }
+        if let Some(task) = cancel_task {
+            self.bridge.send(Command::Cancel { task });
         }
         if confirm {
             self.confirm_market_install();
@@ -767,5 +905,493 @@ impl GuiApp {
         } else if close {
             self.modpack = None;
         }
+    }
+}
+
+/// 弹层里展示安装进度用的一份任务快照（每帧重新取，避免借用 `self.tasks`）。
+struct InstallLive {
+    /// 整批比例（含当前文件的字节进度）——细进度条画的就是它。
+    fraction: f32,
+    state: TaskState,
+    current_file: Option<String>,
+    file_done: u64,
+    file_total: Option<u64>,
+    /// 当前文件第几次尝试（>1 表示断流后正在重下）。
+    attempt: u32,
+    /// 还没开始下文件时用来显示「元数据 / 文件」这类阶段名。
+    stage: Option<crate::core::progress::Stage>,
+    error: Option<String>,
+}
+
+/// 版本下拉的宽度：所有依赖行统一，右边收得齐。
+const DEP_VERSION_WIDTH: f32 = 180.0;
+/// 名称最多占多宽：长项目名一律省略（悬停看全名），不会把右侧的徽标和下拉挤歪。
+const DEP_NAME_MAX_WIDTH: f32 = 200.0;
+/// 状态点所占的一格宽度（点 + 间距），用来给名称预留位置。
+const DEP_DOT_WIDTH: f32 = 14.0;
+
+/// 安装弹层里的一条依赖：整张卡片就是一个开关，不额外放勾选框。
+///
+/// ```text
+/// [图标] [●] 名称 ........ 必须  [版本下拉 ▼]
+/// ```
+///
+/// 是否安装**只看两处视觉信号**，其它地方不重复表达：
+/// - **卡片底色**：白（`palette.panel`）= 会装，灰 = 不安装；
+/// - **版本下拉**：会装时是正常可点的下拉，不安装时整块变灰写「不安装」（不可点）。
+///
+/// 左侧状态点只是个小记号（实心 = 装、空心 = 不装），不用彩色。
+/// 「必须 / 可选」徽标位置固定在版本下拉前面，所有行对齐；「必须」只是提示依赖关系、
+/// 不强制，必须依赖默认开、可选默认关，玩家都可以改。
+///
+/// 行内控件改的是本地占位副本；真正的状态在 `state.deps` 上，走 `toggle_dep` / `pick_dep`。
+#[allow(clippy::too_many_arguments)]
+fn dependency_row(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    dep: &DepChoice,
+    dep_index: usize,
+    // 已经加载好的项目图标（没加载完/没有就是 None，用一个字母占位）。
+    icon: Option<&egui::TextureHandle>,
+    // 这次安装是否已经开始了：开始了就把整行做成只读的「正在安装」。
+    installing: bool,
+    selections: &mut [usize],
+    toggle_dep: &mut Option<usize>,
+    pick_dep: &mut Option<(usize, usize)>,
+) {
+    use crate::core::market::DependencyKind;
+    // 能不能切换：已安装的固定为不装（mods 里已有），其余都能自己选。
+    // 安装已经在跑了就不再让改——改了也不会生效，反而让人以为清单变了。
+    let clickable = !dep.installed && !installing;
+    let on = dep.including && !dep.installed;
+    // 版本区那一块不参与「整卡点击切换」：按下/松开只要落在它身上，就交给版本下拉自己处理。
+    let mut version_rect: Option<egui::Rect> = None;
+    // 卡片底色统一（所有行一样）；装/不装只由「圆点 + 版本框」表达。
+    let response = dependency_frame(palette)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                // 子依赖（依赖的依赖）缩进一档，一眼看出层级关系。
+                if dep.depth > 0 {
+                    ui.add_space(theme::SPACE_4 * f32::from(dep.depth));
+                }
+                // 从左到右固定顺序：[图标][状态点][名称(限长)][徽标][剩余][版本区]。
+                // 「必须/可选」在版本区前面，位置每行一致。
+                let badge_text = match dep.kind {
+                    DependencyKind::Required => "必须",
+                    DependencyKind::Optional => "可选",
+                    _ => "",
+                };
+                let badge_color = if on {
+                    match dep.kind {
+                        DependencyKind::Required => palette.danger,
+                        _ => palette.text_dim,
+                    }
+                } else {
+                    // 不安装时徽标也变灰，不再用红色强调。
+                    palette.text_disabled
+                };
+                let badge_width = if badge_text.is_empty() {
+                    0.0
+                } else {
+                    ui.painter()
+                        .layout_no_wrap(
+                            badge_text.to_owned(),
+                            egui::FontId::proportional(theme::FONT_SMALL),
+                            badge_color,
+                        )
+                        .size()
+                        .x
+                        + theme::SPACE_2
+                };
+                // 名称宽度上限 200：再长也省略，右侧控件才有固定位置。
+                let name_width = (ui.available_width()
+                    - DEP_DOT_WIDTH
+                    - badge_width
+                    - DEP_VERSION_WIDTH
+                    - theme::SPACE_2 * 2.0)
+                    .clamp(48.0, DEP_NAME_MAX_WIDTH);
+
+                // ---- 图标 ----
+                let size = 20.0;
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+                match icon {
+                    Some(texture) => {
+                        ui.painter().image(
+                            texture.id(),
+                            icon_rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                    }
+                    None => {
+                        ui.painter().rect_filled(
+                            icon_rect,
+                            egui::CornerRadius::same(4),
+                            theme::blend(palette.panel, palette.text, 0.10),
+                        );
+                        let initial = dep
+                            .title
+                            .chars()
+                            .next()
+                            .map(|ch| ch.to_uppercase().collect::<String>())
+                            .unwrap_or_default();
+                        ui.painter().text(
+                            icon_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            initial,
+                            egui::FontId::proportional(11.0),
+                            palette.text_dim,
+                        );
+                    }
+                }
+
+                // ---- 状态点：小记号，实心 = 会装，空心 = 不装（不用彩色） ----
+                let (dot_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                if installing {
+                    // 正在装着：用强调色区别于「会装 / 不装」两种静态状态。
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 4.0, palette.accent);
+                } else if on {
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 4.0, palette.ok);
+                } else {
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 4.0, palette.text_disabled);
+                }
+                ui.add_space(theme::SPACE_1);
+
+                // ---- 名称（限长省略） ----
+                let shown = crate::gui::pages::tasks::fit_text(
+                    ui,
+                    &dep.title,
+                    egui::FontId::proportional(theme::FONT_BODY),
+                    palette.text,
+                    name_width,
+                );
+                let name_color = if on || dep.installed {
+                    palette.text
+                } else {
+                    // 不安装：名字变淡，和灰底一致。
+                    palette.text_dim
+                };
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(shown)
+                            .size(theme::FONT_BODY)
+                            .strong()
+                            .color(name_color),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&dep.title);
+                // 两个平台都有这个项目：提前提醒「装哪边都行，别各装一份」。
+                if let Some(cross) = &dep.cross {
+                    let label = format!(
+                        "另见 {}",
+                        if cross.platform == "modrinth" {
+                            "Modrinth"
+                        } else {
+                            "CurseForge"
+                        }
+                    );
+                    ui.label(
+                        egui::RichText::new(label)
+                            .size(theme::FONT_SMALL)
+                            .color(palette.text_dim),
+                    )
+                    .on_hover_text("另一个平台也发布了这个项目：任选一边安装即可，两边都装会撞车");
+                }
+
+                // ---- 剩余空间推开，徽标与版本区贴右对齐 ----
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if installing {
+                        // 安装进行中：版本区换成一句状态，下拉不可用。
+                        ui.label(
+                            egui::RichText::new("正在安装")
+                                .size(theme::FONT_SMALL)
+                                .color(palette.accent),
+                        );
+                    } else {
+                        version_rect = Some(version_area(
+                            ui, palette, dep, dep_index, selections, pick_dep,
+                        ));
+                    }
+                    ui.add_space(theme::SPACE_2);
+                    if !badge_text.is_empty() {
+                        ui.label(
+                            egui::RichText::new(badge_text)
+                                .size(theme::FONT_SMALL)
+                                .strong()
+                                .color(badge_color),
+                        );
+                    }
+                });
+            });
+        })
+        .response;
+
+    // 整卡点击切换：版本区那一块不参与。
+    // `interact` 只认整卡矩形，分不清「点在版本框边上」，所以这里用指针位置判断：
+    // 指针不在版本区内才允许切换，落在版本区内一律交给版本下拉自己处理。
+    if clickable {
+        // 指针是否停在版本区上（悬停与按下都按这个算）。
+        let over_version_area = version_rect.is_some_and(|rect| {
+            ui.ctx()
+                .pointer_latest_pos()
+                .is_some_and(|pos| rect.contains(pos))
+        });
+        let response = response.interact(egui::Sense::click());
+        if response.hovered() && !over_version_area {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let hint = if on {
+            match dep.kind {
+                DependencyKind::Required => "点击跳过（缺了它游戏可能启动不了）",
+                _ => "点击跳过这个可选依赖",
+            }
+        } else {
+            "点击一起安装"
+        };
+        if !over_version_area && response.on_hover_text(hint).clicked() {
+            eprintln!("DBG toggle clicked dep_index={dep_index} over={over_version_area}");
+            *toggle_dep = Some(dep_index);
+        }
+    }
+}
+
+/// 依赖行右侧的固定宽度区域：纳入时是版本下拉，不安装时整块变灰。
+///
+/// 宽度由 [`DEP_VERSION_WIDTH`] 常数决定，不交给 `ComboBox` 自己算（它会把按钮
+/// 收缩到文字宽度，几步就会让各行的框宽窄不一）。这里先用 `allocate_exact_size`
+/// 占好这一格，再手动画按钮外观和文字，内容超长用 `fit_text` 截断。
+fn version_area(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    dep: &DepChoice,
+    dep_index: usize,
+    selections: &mut [usize],
+    pick_dep: &mut Option<(usize, usize)>,
+) -> egui::Rect {
+    let on = dep.including && !dep.installed;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(DEP_VERSION_WIDTH, theme::CONTROL_HEIGHT),
+        if on {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let radius = egui::CornerRadius::same(theme::RADIUS_BUTTON);
+    let (fill, stroke, text_color) = if on {
+        (
+            palette.panel,
+            egui::Stroke::new(1.0, palette.border),
+            palette.text,
+        )
+    } else {
+        // 不安装：整块变灰（这就是「灰色 = 不安装」那个信号）。
+        (
+            theme::blend(palette.panel, palette.text, 0.07),
+            egui::Stroke::new(1.0, theme::blend(palette.panel, palette.border, 0.7)),
+            palette.text_disabled,
+        )
+    };
+    ui.painter()
+        .rect(rect, radius, fill, stroke, egui::StrokeKind::Inside);
+    let arrow_width = theme::SPACE_4;
+    let label = if on {
+        dep.selected
+            .and_then(|index| dep.versions.get(index))
+            .map(|version| version.name.clone())
+            .unwrap_or_else(|| {
+                if dep.loading {
+                    "加载中…".to_owned()
+                } else if dep.error.is_some() {
+                    "加载失败".to_owned()
+                } else {
+                    "请选择版本".to_owned()
+                }
+            })
+    } else if dep.installed {
+        // 已安装的项目：状态只在这里说一次，名字后面不再重复。
+        "已安装".to_owned()
+    } else {
+        "不安装".to_owned()
+    };
+    let shown = crate::gui::pages::tasks::fit_text(
+        ui,
+        &label,
+        egui::FontId::proportional(theme::FONT_SMALL),
+        text_color,
+        DEP_VERSION_WIDTH - theme::SPACE_3 * 2.0 - arrow_width,
+    );
+    let text_pos = egui::pos2(rect.left() + theme::SPACE_3, rect.center().y);
+    ui.painter().text(
+        text_pos,
+        egui::Align2::LEFT_CENTER,
+        &shown,
+        egui::FontId::proportional(theme::FONT_SMALL),
+        text_color,
+    );
+    if on {
+        // 箭头画在右侧固定位置，和文字截断互不影响。
+        let center = egui::pos2(
+            rect.right() - theme::SPACE_3 - arrow_width / 2.0,
+            rect.center().y,
+        );
+        let half = 4.0;
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(center.x - half, center.y - half * 0.5),
+                egui::pos2(center.x + half, center.y - half * 0.5),
+                egui::pos2(center.x, center.y + half * 0.7),
+            ],
+            palette.text_dim,
+            egui::Stroke::NONE,
+        ));
+    }
+
+    if !on {
+        return rect;
+    }
+    let response = response.on_hover_text(label);
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    // 用 egui 的弹出层承载版本列表：`from_toggle_button_response` 自己处理开合，
+    // 点下拉时这次的点击被它消费掉，不会冒泡成「切换安装」。
+    egui::Popup::from_toggle_button_response(&response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+        .width(DEP_VERSION_WIDTH)
+        .show(|ui| {
+            egui::ScrollArea::vertical()
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    for (version_index, version) in dep.versions.iter().enumerate() {
+                        ui.selectable_value(
+                            &mut selections[dep_index],
+                            version_index,
+                            egui::RichText::new(&version.name).size(theme::FONT_SMALL),
+                        )
+                        .clicked()
+                        .then(|| *pick_dep = Some((dep_index, version_index)));
+                    }
+                });
+        });
+    rect
+}
+
+/// 依赖行的外框：所有行统一白底 + 普通边框（装/不装不靠卡片底色区分）。
+///
+/// 只用 `Frame` 的 fill/stroke，不再手动 `painter().rect`——手动画容易用错矩形
+/// （之前在闭包里用 `ui.max_rect()` 把上下的按钮都盖住了）。
+fn dependency_frame(palette: &theme::Palette) -> egui::Frame {
+    let (fill, stroke) = (palette.panel, egui::Stroke::new(1.0, palette.border));
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS_CARD))
+        .inner_margin(egui::Margin::same(theme::SPACE_2 as i8 + 2))
+}
+
+/// 把后台的原始失败信息压成一句人话（完整原文去任务面板/日志里看）。
+fn friendly_install_error(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("tls") || lower.contains("peer closed") || lower.contains("eof") {
+        "下载连接被服务器中断，已自动重试仍失败，请稍后再试。"
+    } else if lower.contains("http 404") || lower.contains("http 403") {
+        "下载地址已失效（文件可能被作者删除），换一个版本试试。"
+    } else if message.contains("已存在同名文件") {
+        "mods 里已有同名文件，先删除或改名再装。"
+    } else if lower.contains("timed out") || lower.contains("timeout") || message.contains("超时")
+    {
+        "下载超时，请检查网络后重试。"
+    } else if message.contains("已取消") {
+        "已取消安装。"
+    } else {
+        "安装失败，详细原因见任务面板。"
+    }
+}
+
+/// 安装弹层里的进度块：一条按字节推进的细进度条，下面是「文件名 · 已下 / 总量」。
+///
+/// 不再画整批的 `ProgressBar`（阶段 · 0/1 · 速度 · 剩 N 秒）：绝大多数安装只装一个
+/// jar，那行信息全是「文件 · 0/1」这种噪音，真正有用的是当前文件下了多少。
+fn draw_install_progress(ui: &mut egui::Ui, palette: &theme::Palette, live: &InstallLive) {
+    let width = ui.available_width().min(520.0);
+    let format_bytes = |bytes: u64| crate::gui::tasks::format_size(bytes as f64);
+
+    // 正在下文件：整批比例 = 已完成文件 + 当前文件字节比例，只装一个时就是文件自己的进度；
+    // 还没开始下（解析依赖 / 排队）时按 0 画，细进度条照样出现，看得出在等。
+    super::thin_progress(
+        ui,
+        palette,
+        live.fraction,
+        super::progress_color_for_state(palette, live.state),
+        width,
+    );
+    ui.add_space(theme::SPACE_1);
+    let mut detail: Vec<String> = Vec::new();
+    if let Some(file) = &live.current_file {
+        detail.push(crate::gui::tasks::short_name(file));
+        if let Some(total) = live.file_total.filter(|total| *total > 0) {
+            detail.push(format!(
+                "{} / {}",
+                format_bytes(live.file_done),
+                format_bytes(total)
+            ));
+        } else if live.file_done > 0 {
+            detail.push(format!("已下载 {}", format_bytes(live.file_done)));
+        }
+    } else if let Some(stage) = live.stage {
+        detail.push(stage.label().to_owned());
+    } else {
+        detail.push("准备中…".to_owned());
+    }
+    if live.attempt > 1 {
+        // 断流重下：进度从 0 重来，得说清楚是重试而不是倒着走。
+        detail.push(format!("连接中断，重试 {}/3", live.attempt));
+    }
+    ui.label(
+        egui::RichText::new(detail.join(" · "))
+            .size(theme::FONT_SMALL)
+            .color(palette.text_dim),
+    );
+
+    // 取消/失败留一句话，别让弹层看起来还在正常跑。
+    match live.state {
+        TaskState::Cancelled => theme::hint(ui, palette, "已取消安装，已完成的部分保留。"),
+        TaskState::Failed => {
+            if let Some(error) = &live.error {
+                // 原始错误往往是几百字的 reqwest 串（还夹着文档链接），弹层只放一句能看懂的话。
+                ui.label(
+                    egui::RichText::new(friendly_install_error(error))
+                        .size(theme::FONT_SMALL)
+                        .color(palette.danger),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::friendly_install_error;
+
+    /// 原始 reqwest 串（带文档链接、多层 cause）不能原样丢给用户。
+    #[test]
+    fn install_errors_are_reduced_to_a_sentence() {
+        let tls = "安装 Iris 失败：下载模组失败：iris.jar：下载响应读取失败：error decoding \
+                   response body: request or response body error: error reading a body from \
+                   connection: peer closed connection without sending TLS close_notify: \
+                   https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof";
+        assert!(friendly_install_error(tls).contains("连接"));
+        assert!(friendly_install_error("下载失败：x 返回 HTTP 404").contains("失效"));
+        assert!(friendly_install_error("安装失败：a.jar 已存在同名文件").contains("同名"));
+        assert!(friendly_install_error("完全看不懂的一场灾难").contains("任务面板"));
     }
 }

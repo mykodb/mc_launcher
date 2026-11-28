@@ -11,6 +11,8 @@ use crate::core::progress::{Progress, Stage};
 
 use super::events::{TaskId, TaskKind, TaskState};
 
+/// 下载断流时的总尝试次数（和 `core::market::DOWNLOAD_ATTEMPTS` 对齐），只用于显示「重试 2/3」。
+const RETRY_ATTEMPTS_SHOWN: u32 = 3;
 /// 速度窗口：只统计最近 3 秒。
 const SPEED_WINDOW: Duration = Duration::from_secs(3);
 /// 成功/失败的点亮多久（之后从抽屉里自动消失）。
@@ -28,7 +30,14 @@ pub struct Task {
     pub done: usize,
     pub total: usize,
     pub current_file: Option<String>,
+    /// 整批已经收到的字节数（跨文件累加）。
     pub bytes: u64,
+    /// 当前这个文件已经下载的字节数；`FileStart` 时清零。
+    pub file_done: u64,
+    /// 当前这个文件的总字节数（Content-Length）；拿不到就是 `None`。
+    pub file_total: Option<u64>,
+    /// 当前文件正在第几次尝试（从 1 开始，重连后递增）；用来在副标题里提示重试。
+    pub attempt: u32,
     pub started: Instant,
     pub ended: Option<Instant>,
     pub pid: Option<u32>,
@@ -50,6 +59,9 @@ impl Task {
             total: 0,
             current_file: None,
             bytes: 0,
+            file_done: 0,
+            file_total: None,
+            attempt: 1,
             started: Instant::now(),
             ended: None,
             pid: None,
@@ -71,16 +83,26 @@ impl Task {
                 self.total = *total;
                 self.done = 0;
                 self.bytes = 0;
+                self.current_file = None;
+                self.file_done = 0;
+                self.file_total = None;
                 self.detail = stage.label().to_owned();
             }
-            Progress::FileStart {
-                path,
-                total_bytes: _,
-            } => {
+            Progress::FileStart { path, total_bytes } => {
+                // 同一个文件重试（换源）会再发一次 FileStart：这一文件的字节数重算，
+                // 整批的 `bytes` 保留（开头会按新的一次重新累加）。
                 self.current_file = Some(path.clone());
+                self.file_done = 0;
+                self.file_total = *total_bytes;
+                self.attempt = 1;
+            }
+            Progress::Retrying { attempt } => {
+                self.attempt = *attempt;
+                self.file_done = 0;
             }
             Progress::Bytes { delta } => {
                 self.bytes += delta;
+                self.file_done += delta;
                 let now = Instant::now();
                 self.samples.push_back((now, self.bytes));
                 while let Some((at, _)) = self.samples.front() {
@@ -92,8 +114,12 @@ impl Task {
                 }
             }
             Progress::FileDone { .. } => {
-                self.done += 1;
+                // 没真的下载（本地已有 / 失败）的文件也要把分母消化掉。
+                self.done = (self.done + 1).min(self.total.max(self.done + 1));
                 self.current_file = None;
+                self.file_done = 0;
+                self.file_total = None;
+                self.attempt = 1;
             }
             Progress::GameLine { .. } => {}
         }
@@ -116,12 +142,14 @@ impl Task {
 
     /// 剩余时间（只在有总量、有速度时给）。
     pub fn remaining(&self) -> Option<Duration> {
-        let speed = self.speed();
-        if self.total == 0 || self.done >= self.total || speed <= 0.0 {
+        if self.total == 0 || self.done >= self.total || self.speed() <= 0.0 {
             return None;
         }
-        // 文件数不准（每个文件大小差很多），有字节数就按字节，没有就按文件数。
-        let fraction_done = self.done as f64 / self.total as f64;
+        // 文件数不准（每个文件大小差很多），按「已完成的整文件比例」折算总时长；
+        // 正在下的那个文件只算半格，让估算在下载过程中也能给出一个数
+        // （否则第一个文件下完之前永远显示不出剩余时间）。
+        let progressed = self.done as f64 + self.file_fraction().unwrap_or(0.0) as f64 * 0.5;
+        let fraction_done = (progressed / self.total as f64).min(1.0);
         let elapsed = self.started.elapsed().as_secs_f64();
         if fraction_done <= 0.0 || elapsed <= 0.0 {
             return None;
@@ -131,12 +159,24 @@ impl Task {
         Some(Duration::from_secs_f64(left))
     }
 
-    /// 进度条比例 0..=1。
+    /// 当前这个文件的下载比例 0..=1。总量未知时返回 `None`。
+    pub fn file_fraction(&self) -> Option<f32> {
+        let total = self.file_total.filter(|total| *total > 0)?;
+        Some((self.file_done as f32 / total as f32).clamp(0.0, 1.0))
+    }
+
+    /// 整批的进度比例 0..=1。
+    ///
+    /// 分母是文件数：已完成的文件算整份，正在下的文件按它自己的字节比例折进去。
+    /// 这样一边下大 jar 一边推进度条，不会等文件下完才跳一格；分母为 0
+    /// （元数据阶段这类没有文件数的阶段）时按「不知道」返回 0。
     pub fn fraction(&self) -> f32 {
         if self.total == 0 {
             return 0.0;
         }
-        (self.done as f32 / self.total as f32).clamp(0.0, 1.0)
+        let current = self.file_fraction().unwrap_or(0.0);
+        let units = self.done.min(self.total) as f32 + current;
+        (units / self.total as f32).clamp(0.0, 1.0)
     }
 
     /// 已经结束足够久，可以从抽屉里去掉。
@@ -171,17 +211,50 @@ impl Task {
         if self.bytes > 0 {
             parts.push(format_size(self.bytes as f64));
         }
+        if let Some(file_total) = self.file_total.filter(|total| *total > 0) {
+            // 正在下的文件：`12.3 / 45.6 MB`，比整批累计更直观。
+            parts.push(format!(
+                "{} / {}",
+                format_size(self.file_done as f64),
+                format_size(file_total as f64)
+            ));
+        }
         let speed = self.speed();
         if speed > 0.0 {
             parts.push(format!("{}/s", format_size(speed)));
         }
-        if let Some(left) = self.remaining() {
-            parts.push(format!("剩 {}", format_duration(left)));
+        if let Some(left) = self.remaining_files() {
+            let left_after = self.total - self.done;
+            parts.push(format!(
+                "剩 {}（{left_after} 个文件）",
+                format_duration(left)
+            ));
+        } else if let Some(left) = self.remaining_file_bytes().filter(|_| self.speed() > 0.0) {
+            // 只有一个文件时按这个文件自己的剩余字节算，比按文件数估算准。
+            let secs = (left as f64 / self.speed()).round() as u64;
+            parts.push(format!("剩 {}", format_duration(Duration::from_secs(secs))));
+        }
+        if self.attempt > 1 {
+            parts.push(format!("重试 {}/{}", self.attempt, RETRY_ATTEMPTS_SHOWN));
         }
         if let Some(file) = &self.current_file {
             parts.push(short_name(file));
         }
         parts.join(" · ")
+    }
+
+    /// 按文件数估算的剩余时间；只有一个文件在批里时没有意义（返回 `None`）。
+    fn remaining_files(&self) -> Option<Duration> {
+        if self.total <= 1 || self.done >= self.total {
+            return None;
+        }
+        self.remaining()
+    }
+
+    /// 当前文件离下完还差多少字节。
+    fn remaining_file_bytes(&self) -> Option<u64> {
+        let total = self.file_total?;
+        Some(total.saturating_sub(self.file_done))
     }
 
     /// 运行中显示已运行时长。
@@ -277,6 +350,132 @@ mod tests {
         assert_eq!(task.total, 3);
         assert_eq!(task.bytes, 10);
         assert!((task.fraction() - 1.0 / 3.0).abs() < 1e-6);
+    }
+
+    /// 一个文件下到一半：整批进度条要按这个文件的字节比例推进，而不是等它下完才跳。
+    #[test]
+    fn fraction_advances_within_the_current_file() {
+        let mut task = Task::new(1, TaskKind::InstallMods, "x");
+        task.apply(&Progress::StageStart {
+            stage: Stage::Files,
+            total: 2,
+        });
+        task.apply(&Progress::FileStart {
+            path: "a.jar".into(),
+            total_bytes: Some(100),
+        });
+        task.apply(&Progress::Bytes { delta: 50 });
+        assert_eq!(task.file_done, 50);
+        assert_eq!(task.file_total, Some(100));
+        assert_eq!(task.file_fraction(), Some(0.5));
+        // 2 个文件，第一个下了一半 → 0.5 / 2。
+        assert!((task.fraction() - 0.25).abs() < 1e-6);
+        task.apply(&Progress::FileDone {
+            path: "a.jar".into(),
+            ok: true,
+            skipped: false,
+        });
+        assert_eq!(task.file_done, 0);
+        assert_eq!(task.file_total, None);
+        assert_eq!(task.file_fraction(), None);
+        assert!((task.fraction() - 0.5).abs() < 1e-6);
+    }
+
+    /// 同一个文件换源重试：这一文件的字节数从 0 重算，整批累计保留。
+    #[test]
+    fn retry_resets_only_the_current_file() {
+        let mut task = Task::new(1, TaskKind::DownloadAssets, "x");
+        task.apply(&Progress::StageStart {
+            stage: Stage::Assets,
+            total: 2,
+        });
+        task.apply(&Progress::FileStart {
+            path: "a".into(),
+            total_bytes: Some(100),
+        });
+        task.apply(&Progress::Bytes { delta: 40 });
+        task.apply(&Progress::FileStart {
+            path: "a".into(),
+            total_bytes: Some(120),
+        });
+        assert_eq!(task.file_done, 0);
+        assert_eq!(task.file_total, Some(120));
+        assert_eq!(task.bytes, 40);
+    }
+
+    /// 没有 Content-Length（总量未知）时不能把进度条写成满格，也不能崩。
+    #[test]
+    fn unknown_file_size_keeps_fraction_at_file_level_zero() {
+        let mut task = Task::new(1, TaskKind::InstallMods, "x");
+        task.apply(&Progress::StageStart {
+            stage: Stage::Files,
+            total: 1,
+        });
+        task.apply(&Progress::FileStart {
+            path: "a.jar".into(),
+            total_bytes: None,
+        });
+        task.apply(&Progress::Bytes { delta: 10 });
+        assert_eq!(task.file_fraction(), None);
+        assert_eq!(task.fraction(), 0.0);
+        // 元数据阶段没有文件数：进度条比例保持 0，但副标题要有阶段名。
+        task.apply(&Progress::StageStart {
+            stage: Stage::Meta,
+            total: 0,
+        });
+        assert_eq!(task.fraction(), 0.0);
+        assert!(task.subtitle().starts_with(Stage::Meta.label()));
+    }
+
+    /// 副标题在下载中要写出当前文件和「已下 / 总量」，用户在弹层里就看得到字节进度。
+    #[test]
+    fn subtitle_shows_current_file_bytes() {
+        let mut task = Task::new(1, TaskKind::InstallMods, "x");
+        task.apply(&Progress::StageStart {
+            stage: Stage::Files,
+            total: 1,
+        });
+        task.apply(&Progress::FileStart {
+            path: "mods/foo.jar".into(),
+            total_bytes: Some(2 * 1024 * 1024),
+        });
+        task.apply(&Progress::Bytes { delta: 1024 * 1024 });
+        let subtitle = task.subtitle();
+        assert!(subtitle.contains("1.0 MB / 2.0 MB"), "{subtitle}");
+        assert!(subtitle.contains("foo.jar"), "{subtitle}");
+    }
+
+    /// 断流重连：副标题要写出「重试 2/3」，重试清掉的只是当前文件的字节。
+    #[test]
+    fn retry_is_visible_and_resets_current_file() {
+        let mut task = Task::new(1, TaskKind::InstallMods, "x");
+        task.apply(&Progress::StageStart {
+            stage: Stage::Files,
+            total: 2,
+        });
+        task.apply(&Progress::FileStart {
+            path: "Iris Shaders.jar".into(),
+            total_bytes: Some(1024),
+        });
+        task.apply(&Progress::Bytes { delta: 640 });
+        assert_eq!(task.attempt, 1);
+        task.apply(&Progress::Retrying { attempt: 2 });
+        assert_eq!(task.attempt, 2);
+        assert_eq!(task.file_done, 0);
+        assert_eq!(task.file_total, Some(1024));
+        assert!(task.subtitle().contains("重试 2/3"), "{}", task.subtitle());
+        // 换源后重新下完，attempt 回到 1，副标题不再提示重试。
+        task.apply(&Progress::FileStart {
+            path: "Iris Shaders.jar".into(),
+            total_bytes: Some(1024),
+        });
+        task.apply(&Progress::FileDone {
+            path: "Iris Shaders.jar".into(),
+            ok: true,
+            skipped: false,
+        });
+        assert_eq!(task.attempt, 1);
+        assert!(!task.subtitle().contains("重试"));
     }
 
     #[test]

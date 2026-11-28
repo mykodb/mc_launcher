@@ -585,18 +585,37 @@ pub(super) fn market_page(app: &mut GuiApp, ui: &mut egui::Ui, instance: &Instan
                                         item.platform,
                                         &item.project_id,
                                     ));
+                            // 这个项目正在装（作为主件或依赖）：按钮换成不可点的「正在安装」，
+                            // 免得安装途中还能再点一次，也让人看得出后台在干活。
+                            let installing =
+                                app.market_is_installing(&crate::core::relations::project_key(
+                                    item.platform,
+                                    &item.project_id,
+                                ));
                             // 两个按钮同宽：「安装」和灰色的「已安装」按更长的那个对齐。
                             let button_width = ui.fonts_mut(|fonts| {
                                 fonts
                                     .layout_no_wrap(
-                                        "已安装".to_owned(),
+                                        "正在安装".to_owned(),
                                         egui::FontId::proportional(theme::FONT_BODY),
                                         palette.text,
                                     )
                                     .size()
                                     .x
                             }) + 2.0 * ui.spacing().button_padding.x;
-                            if let Some(entry) = installed {
+                            if installing {
+                                let button = egui::Button::new(
+                                    egui::RichText::new("正在安装")
+                                        .size(theme::FONT_BODY)
+                                        .color(palette.text_dim),
+                                )
+                                .fill(palette.elevated)
+                                .stroke(egui::Stroke::new(1.0, palette.border))
+                                .corner_radius(egui::CornerRadius::same(theme::RADIUS_BUTTON))
+                                .min_size(egui::vec2(button_width, theme::CONTROL_HEIGHT));
+                                ui.add_enabled(false, button)
+                                    .on_hover_text("正在下载安装，进度见任务面板");
+                            } else if let Some(entry) = installed {
                                 let button = egui::Button::new(
                                     egui::RichText::new("已安装")
                                         .size(theme::FONT_BODY)

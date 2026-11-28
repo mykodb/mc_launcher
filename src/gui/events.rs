@@ -18,6 +18,8 @@ pub enum TaskKind {
     DownloadAssets,
     DownloadRuntime,
     ScanMods,
+    /// 从市场下载并安装模组（含依赖）。
+    InstallMods,
     ImportModpack,
     Run,
     Login,
@@ -32,6 +34,7 @@ impl TaskKind {
             Self::DownloadAssets => "下载资源",
             Self::DownloadRuntime => "下载 Java",
             Self::ScanMods => "扫描模组",
+            Self::InstallMods => "安装模组",
             Self::ImportModpack => "导入整合包",
             Self::Run => "启动游戏",
             Self::Login => "登录",
@@ -47,6 +50,7 @@ impl TaskKind {
                 | Self::InstallLoader
                 | Self::DownloadAssets
                 | Self::DownloadRuntime
+                | Self::InstallMods
                 | Self::ImportModpack
         )
     }
@@ -85,6 +89,8 @@ pub enum Command {
         instance_dir: PathBuf,
         /// `(文件名, 绝对路径)`。
         files: Vec<(String, PathBuf)>,
+        /// 已经不在 `mods/` 里的文件名：顺手从缓存里摘掉，让陈旧记录自愈。
+        stale: Vec<String>,
     },
     /// 启动一个实例（缺什么补什么）。
     Launch { task: TaskId, instance: String },
@@ -147,6 +153,8 @@ pub enum Command {
     DeleteMods {
         instance: String,
         dir: PathBuf,
+        /// 实例根目录，删成功后顺带摘掉关系缓存里对应的记录。
+        instance_dir: PathBuf,
         keys: Vec<String>,
     },
     /// 把拖进来的 jar / zip 复制进实例的 `mods/`（重名自动加序号）。
@@ -179,6 +187,24 @@ pub enum Command {
         game_version: String,
         loader: Option<LoaderKind>,
     },
+    /// 拉「主版本的某个依赖项目」的可安装版本列表（安装弹层里的一条待选依赖）。
+    MarketDepVersions {
+        request: u64,
+        /// 弹层里当前选中的主版本（用它在对话框里给每条依赖做版本下拉）。
+        dep_request: u64,
+        project_id: String,
+        platform: crate::core::market::MarketPlatform,
+        game_version: String,
+        loader: Option<LoaderKind>,
+    },
+    /// 拉某条依赖项目的名称和图标（和是否勾选无关，卡片上总要显示是什么项目）。
+    MarketDepIdentity {
+        request: u64,
+        /// 弹层当前批次号；对不上就丢弃晚到的结果。
+        dep_request: u64,
+        project_id: String,
+        platform: crate::core::market::MarketPlatform,
+    },
     /// 下载并安装一个具体版本到实例的 `mods/`。
     MarketCrossLink {
         request: u64,
@@ -188,8 +214,19 @@ pub enum Command {
         title: String,
     },
     MarketInstall {
+        /// 进度/成败都挂在这个任务上，和安装版本、导入整合包走同一条任务路径。
+        task: TaskId,
         request: u64,
         version: Box<crate::core::market::MarketVersion>,
+        /// 用户在弹层里勾选的依赖版本：`(project_id, 版本)`。
+        ///
+        /// **勾选决定装什么**：这份清单就是这次全部要下载的东西（连同主件），
+        /// 后台不会再自己补装别的依赖——包括「必须」依赖，跳过的就是不装。
+        chosen: Vec<(String, Box<crate::core::market::MarketVersion>)>,
+        /// 弹层里被玩家明确**跳过**的依赖 project id（含必须依赖）。
+        ///
+        /// 与 `chosen` 互补，后台用它再兜一次「绝不下载」。
+        skipped: Vec<String>,
         dir: PathBuf,
         /// 实例根目录，关系缓存写在 `<instance>/.mc_launcher/cache/relations.json`。
         instance_dir: PathBuf,
@@ -236,6 +273,8 @@ pub enum Event {
     Succeeded(TaskId),
     /// 任务失败。
     Failed(TaskId, String),
+    /// 任务被用户取消（不是失败：任务面板按「已取消」收尾，不弹错误提示）。
+    Cancelled(TaskId),
     /// 游戏退出了（带退出状态说明）。
     GameExited(TaskId, String),
     /// 状态栏一句话。
@@ -313,12 +352,45 @@ pub enum Event {
         request: u64,
         versions: Vec<crate::core::market::MarketVersion>,
     },
+    /// 主版本某条依赖项目的可安装版本列表拉到了（弹层里做版本下拉）。
+    MarketDepVersions {
+        request: u64,
+        /// 弹层当前批次号；对不上就丢弃晚到的结果。
+        dep_request: u64,
+        project_id: String,
+        versions: Vec<crate::core::market::MarketVersion>,
+    },
+    /// 某条依赖项目的标题和图标先到了：卡片从 project_id 占位换成真正的名字。
+    ///
+    /// 市场版本接口里没有项目名，名字只能另查；它比版本列表轻，常常先回来。
+    MarketDepIdentity {
+        request: u64,
+        dep_request: u64,
+        project_id: String,
+        title: String,
+        icon_url: Option<String>,
+    },
     /// 拉某个项目的版本列表失败（弹层不能一直卡在「加载中」）。
     MarketVersionsFailed { request: u64, message: String },
-    /// 安装完成，带回落地的文件名。
-    MarketInstallDone { request: u64, file_name: String },
+    /// 安装完成，带回落地的文件名（主件 + 依赖可能多个）。
+    MarketInstallDone {
+        request: u64,
+        file_names: Vec<String>,
+        /// 这次实际装上的 `(平台, project_id)`：写进弹层的「本次已装」，
+        /// 再补查一次跨平台对应，关系缓存里没有的记录也能立刻认出「已安装」。
+        installed_projects: Vec<(crate::core::market::MarketPlatform, String)>,
+        /// 这次尝试装的全部项目（主件 + 依赖）：用来把界面的「正在安装」清干净，
+        /// 包括最后一步失败、没进 `installed_projects` 的那些。
+        attempted_projects: Vec<(crate::core::market::MarketPlatform, String)>,
+    },
     /// 安装失败。
-    MarketInstallFailed { request: u64, message: String },
+    MarketInstallFailed {
+        request: u64,
+        message: String,
+        /// 这次尝试装的项目：成功落盘的那些可能已经装上了，失败的没装上，
+        /// 但两者都要从界面的「正在安装」里摘掉——这条任务已经结束了。
+        attempted_projects: Vec<(crate::core::market::MarketPlatform, String)>,
+    },
     /// 跨平台对应关系查完了（`link` 为 None 表示两边对不上）。
     MarketCrossLink {
         request: u64,

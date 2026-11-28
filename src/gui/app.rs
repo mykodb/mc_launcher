@@ -217,6 +217,111 @@ impl Default for MarketState {
     }
 }
 
+/// 市场「安装」弹层里，主版本带出来的一条待选依赖项目。
+#[derive(Debug, Clone)]
+pub struct DepChoice {
+    pub project_id: String,
+    /// 本依赖版本列表的请求号；晚到/错批的结果用它对上。
+    pub request: u64,
+    /// 展示名。市场版本接口里没有项目名，名字要另查：查到前先显示
+    /// 「依赖 #项目的短 id」，`MarketDepIdentity` 到了再换成真正的标题。
+    pub title: String,
+    /// 项目名是否已经拿到（否则卡片上标一个「查询中」的小字）。
+    pub titled: bool,
+    /// 图标地址：`MarketDepIdentity` 带来后走市场图标缓存加载。
+    pub icon_url: Option<String>,
+    /// 身份查询的请求号（与版本列表的 `request` 分开，两者并行且互不覆盖）。
+    pub title_request: Option<u64>,
+    /// 这个项目在另一个平台上的对应项目（查到了才能标「两个平台都能装」）。
+    pub cross: Option<crate::core::market::CrossLink>,
+    /// 同一模组已经以**另一个平台**的身份装在实例里了：游戏眼里是同一个 mod，
+    /// 这里直接当成「已安装」，不再给安装/选版本的机会。
+    pub cross_installed: Option<crate::core::relations::RelationEntry>,
+    /// mods/ 里已经有同名 jar：多半是失败后重试、或手动放进去的。
+    ///
+    /// 关系缓存里没记这一条时「已安装」判不出来，但也不能再装——
+    /// `install_version` 会以「已存在同名文件」失败。所以按文件名再兜一层。
+    pub file_present: bool,
+    pub kind: crate::core::market::DependencyKind,
+    /// 是否纳入本次安装（required 恒真、禁改；optional 默认不选、可勾）。
+    pub including: bool,
+    /// 实例里已经有这个项目了，不必再装（界面上标灰提示）。
+    pub installed: bool,
+    pub versions: Vec<crate::core::market::MarketVersion>,
+    /// 用户选中的版本下标；默认取排第一的（最新），下拉里可改。
+    pub selected: Option<usize>,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// 上一次摊平时的「期望勾选」，用来在父级取消/恢复时回尽量保持用户自己的选择。
+    pub previous_want: bool,
+    /// 缩进层级：0 是主版本的直接依赖，1 是依赖的依赖……
+    pub depth: u8,
+    /// 这次选中版本自身声明、但弹层里还没有卡片的子依赖：摊平下一层时再展开。
+    pub pending_children: Vec<crate::core::market::DepSpec>,
+    /// 玩家手动改过的勾选（`None` = 按默认），写回树上用。
+    pub forced_wanted: Option<bool>,
+    /// 上级没勾，所以这张卡被动变成「不安装」（界面据此提示原因）。
+    pub disabled_by_parent: bool,
+}
+
+impl DepChoice {
+    /// 这条依赖默认勾不勾：必须依赖默认勾，可选默认不勾。
+    pub fn kind_wanted_by_default(&self) -> bool {
+        self.kind == crate::core::market::DependencyKind::Required
+    }
+
+    /// 还没生成过卡片的依赖先放一张占位（名字用短 id，后面身份查询再补）。
+    pub fn placeholder(spec: &crate::core::market::DepSpec) -> Self {
+        Self {
+            project_id: spec.project_id.clone(),
+            request: 0,
+            title: format!(
+                "依赖 #{}",
+                crate::gui::app::market::short_project_id(&spec.project_id)
+            ),
+            titled: false,
+            icon_url: None,
+            title_request: None,
+            cross: None,
+            cross_installed: None,
+            file_present: false,
+            kind: spec.kind,
+            including: false,
+            installed: false,
+            versions: Vec::new(),
+            selected: None,
+            loading: false,
+            error: None,
+            previous_want: false,
+            depth: 0,
+            pending_children: Vec::new(),
+            forced_wanted: None,
+            disabled_by_parent: false,
+        }
+    }
+}
+
+/// 依赖树上的一个节点：一条依赖声明 + 它被展开后的子依赖。
+#[derive(Debug, Clone)]
+pub struct DepNode {
+    pub spec: crate::core::market::DepSpec,
+    pub members: Vec<DepNode>,
+}
+
+/// 上一次市场安装的上下文：失败后从任务面板点「重试」时，重新打开发安装弹层，
+/// 并把用户上次选的版本、依赖勾选复原（不必再翻一遍版本列表）。
+#[derive(Debug, Clone)]
+pub struct InstallRetry {
+    /// 发起这次安装的任务。
+    pub task: TaskId,
+    pub title: String,
+    /// 带图标选择用的市场条目快照（重新开弹层要它）。
+    pub item: crate::core::market::MarketItem,
+    /// 弹层所在实例的目录；切了实例就不该再重试到这个实例上。
+    pub instance_dir: std::path::PathBuf,
+    pub attempt: InstallAttempt,
+}
+
 /// 市场「安装」弹层：先拉版本列表，再挑一个下载。
 #[derive(Debug, Clone, Default)]
 pub struct InstallState {
@@ -228,7 +333,25 @@ pub struct InstallState {
     pub selected: Option<usize>,
     pub loading: bool,
     pub installing: bool,
+    /// 这次安装对应的任务 id：弹层按它显示实时进度（速度/剩余），而不是干等一句话。
+    pub task: Option<TaskId>,
     pub error: Option<String>,
+    /// 选中主版本后从版本声明里带出的待选依赖（摊平后的卡片列表，含子依赖）。
+    pub deps: Vec<DepChoice>,
+    /// 依赖树：只在「勾选展开」时按需长出子层，`sync_deps` 再摊平成 `deps`。
+    pub deps_tree: Vec<DepNode>,
+    /// 依赖版本的拉取批次号；对应每个 `DepChoice.request`。
+    pub deps_request: u64,
+    /// 上次点「安装」时的版本下标 / 依赖勾选，失败后「重试」用它把选项复原。
+    pub last_attempt: Option<InstallAttempt>,
+}
+
+/// 一次点「安装」时用户在弹层里做的选择（失败重试时原样恢复）。
+#[derive(Debug, Clone, Default)]
+pub struct InstallAttempt {
+    pub selected: Option<usize>,
+    /// 依赖 project_id → 选中的版本 id（`None` = 自动挑正式版）。
+    pub chosen: Vec<(String, Option<String>)>,
 }
 
 pub struct GuiApp {
@@ -304,8 +427,24 @@ pub struct GuiApp {
     pub market_url_pending: std::collections::HashSet<String>,
     pub market_url_request: u64,
     pub market_installed: std::collections::BTreeMap<String, crate::core::relations::RelationEntry>,
+    /// 跨平台对应「查过但没对上」的项目：可能是旧规则（只比首位作者）漏判，
+    /// 打开模组页时每个项目重查一次，用 `platform:project_id` 记着别再重复发。
+    pub cross_recheck_sent: std::collections::HashMap<String, bool>,
+    /// 本次会话刚装上、但关系缓存还没来得及补全的项目（`platform:project_id`）。
+    ///
+    /// 安装完成 → 后台关系补写之间有个窗口，市场卡片和依赖列表会误判「没装」；
+    /// 这里先记下，`reload_relations` 时并进 `market_installed`。
+    pub market_just_installed:
+        std::collections::BTreeMap<String, crate::core::relations::RelationEntry>,
+    /// 正在安装的项目（`platform:project_id`），含这次一起装的依赖。
+    ///
+    /// 发命令时就把整份清单（主件 + 勾选的依赖）记进来，市场卡片和依赖行据此显示
+    /// 「正在安装」；安装结束（成功 / 失败 / 取消）时按同一份清单清掉。
+    pub market_installing: std::collections::BTreeSet<String>,
     /// 安装弹层的请求编号。
     pub market_install_request: u64,
+    /// 安装弹层里给「已选依赖」拉版本列表的请求编号（每条依赖各占一号）。
+    pub dep_versions_request: u64,
     /// 最近一次健康检查的结果（缺依赖 / 重复 id / 冲突），行内和横幅用。
 
     /// 文件名 → 上游项目（Modrinth / CurseForge），异步补全。
@@ -412,6 +551,12 @@ pub struct GuiApp {
     relations_backfill_sent: HashSet<String>,
     /// 「跨平台记录没存 slug」的修复是否已经发过，避免反复触发。
     relations_cross_sent: bool,
+    /// 「陈旧关系记录」的清理是否已经发过，避免同一实例反复发请求。
+    relations_stale_sent: bool,
+    /// 任务抽屉里正在展开「详情」的那个失败任务（一次只展开一个）。
+    pub task_error_expanded: Option<TaskId>,
+    /// 上一次市场安装的上下文：失败后任务面板「重试」按钮据此重开弹层。
+    pub last_install: Option<InstallRetry>,
     /// 市场图标下载失败的键：同一会话不再重试，免得一直卡在「加载中」。
     market_icon_failed: HashSet<String>,
     socket: PathBuf,
@@ -480,13 +625,19 @@ impl GuiApp {
             market_icons: std::collections::HashMap::new(),
             market_icons_pending: HashSet::new(),
             market_install: None,
+            task_error_expanded: None,
+            last_install: None,
             market_installed: std::collections::BTreeMap::new(),
+            market_just_installed: std::collections::BTreeMap::new(),
+            market_installing: std::collections::BTreeSet::new(),
+            cross_recheck_sent: std::collections::HashMap::new(),
             scan_identity_count: 0,
             market_cross_pending: std::collections::HashSet::new(),
             market_url_pending: std::collections::HashSet::new(),
             market_url_request: 0,
             market_cross_request: 0,
             market_install_request: 0,
+            dep_versions_request: 0,
 
             detail_error: None,
             detail_edit: DetailEdit::default(),
@@ -557,6 +708,7 @@ impl GuiApp {
             detail_dirty: None,
             relations_backfill_sent: HashSet::new(),
             relations_cross_sent: false,
+            relations_stale_sent: false,
             market_icon_failed: HashSet::new(),
             socket,
             ctx: cc.egui_ctx.clone(),
@@ -668,6 +820,7 @@ impl GuiApp {
             self.market = MarketState::default();
             self.relations_backfill_sent.clear();
             self.relations_cross_sent = false;
+            self.relations_stale_sent = false;
             self.market_install = None;
         }
         let instance_loader = instance.loader;
@@ -1415,6 +1568,12 @@ impl eframe::App for GuiApp {
         if self.running_tasks() > 0 {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
+        // 失败重试重新打开的弹层：版本列表一到就按上次的选择复原（只触发一次）。
+        if self.market_install.as_ref().is_some_and(|state| {
+            state.last_attempt.is_some() && !state.loading && !state.versions.is_empty()
+        }) {
+            self.restore_install_attempt();
+        }
 
         // 离开设置页 / 实例设置表单：立刻把防抖里的改动落盘，别留到下次进来。
         if page_before == Page::Settings && self.page != Page::Settings {
@@ -1442,7 +1601,12 @@ pub fn save_config(config: &Config, paths: &Paths, on_error: impl FnOnce(anyhow:
 
 /// 任务的进度条颜色。
 pub fn progress_color(palette: &Palette, task: &Task) -> Color32 {
-    match task.state {
+    progress_color_for_state(palette, task.state)
+}
+
+/// 按任务状态取进度条颜色（不借任务本体，弹层只拿了一份快照）。
+pub fn progress_color_for_state(palette: &Palette, state: TaskState) -> Color32 {
+    match state {
         TaskState::Failed => palette.danger,
         TaskState::Cancelled => palette.text_disabled,
         _ => palette.accent,
