@@ -222,48 +222,13 @@ impl GuiApp {
                     // 依赖清单：主版本选好后，把它声明的依赖（必须/可选）逐张卡片列出。
                     // 卡片排成网格式的两列自适布局，长版本名也不会把弹层撑宽。
                     if state.selected.is_some() && !state.deps.is_empty() {
-                        // 计数只算**主版本自己声明的**依赖，不含展开出来的子层——
-                        // 否则「必须 5 · 可选 4」会因为多展开几个子依赖而变成
-                        // 「必须 7 · 可选 5」，和这个版本实际声明的东西对不上。
-                        let declared = state
-                            .selected
-                            .and_then(|index| state.versions.get(index))
-                            .map(|version| &version.dependencies);
-                        let required = declared
-                            .map(|deps| {
-                                deps.iter()
-                                    .filter(|dep| {
-                                        dep.kind == crate::core::market::DependencyKind::Required
-                                    })
-                                    .count()
-                            })
-                            .unwrap_or_else(|| {
-                                state
-                                    .deps
-                                    .iter()
-                                    .filter(|dep| {
-                                        dep.kind == crate::core::market::DependencyKind::Required
-                                    })
-                                    .count()
-                            });
-                        let optional = declared
-                            .map(|deps| {
-                                deps.iter()
-                                    .filter(|dep| {
-                                        dep.kind == crate::core::market::DependencyKind::Optional
-                                    })
-                                    .count()
-                            })
-                            .unwrap_or_default();
                         ui.add_space(theme::SPACE_3);
                         ui.separator();
                         ui.label(
-                            egui::RichText::new(format!(
-                                "依赖（必须 {required} · 可选 {optional}）"
-                            ))
-                            .size(theme::FONT_BODY)
-                            .strong()
-                            .color(palette.text),
+                            egui::RichText::new("依赖")
+                                .size(theme::FONT_BODY)
+                                .strong()
+                                .color(palette.text),
                         );
                         ui.add_space(theme::SPACE_2);
                         // 列表：每条依赖一行，所有行等宽对齐，版本下拉靠右收口。
