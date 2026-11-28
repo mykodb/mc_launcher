@@ -519,7 +519,7 @@ impl GuiApp {
                     } else if self.mods_updates_cached {
                         "这是几分钟内的检查结果，没有重新联网。想强制重查点右上角「刷新」。"
                     } else {
-                        "勾选要更新的模组，逐个下载并替换旧文件；旧的会备份到 mods_backup/ 下留底。"
+                        "点一下要更新的模组（实心点 = 会更新），逐个下载并替换旧文件；旧的会备份到 mods_backup/ 下留底。"
                     })
                     .size(theme::FONT_SMALL)
                     .color(palette.text_dim),
@@ -566,94 +566,101 @@ impl GuiApp {
                                 let icon = self.scan.as_ref().and_then(|scan| {
                                     scan.icons.get(display).and_then(|icon| icon.clone())
                                 });
-                                // 不显示旧版本：这一行出现本身就说明「有更新」，旧版本号是
-                                // 重复信息，而且它经常就是文件名里的那个数字。玩家要决策的
-                                // 是「升到哪个版本、多大、是不是正式版」。
-                                let size = update
-                                    .latest
-                                    .file_size
-                                    .map(crate::gui::pages::format_size)
-                                    .unwrap_or_default();
-                                let new_part = format!("{} {size}", update.latest.name);
+                                // 不显示旧版本与体积：这一行出现本身就说明「有更新」，
+                                // 旧版本号经常就是文件名里的那个数字，体积也不是决策点。
 
-                                // 一行一张卡片，和依赖列表同一套外观。
-                                dependency_frame(palette).show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        let enabled = !self.mods_updates_running;
-                                        if ui
-                                            .add_enabled(
-                                                enabled,
-                                                egui::Checkbox::without_text(&mut checked),
-                                            )
-                                            .changed()
-                                        {
-                                            if checked {
-                                                self.mods_updates_checked
-                                                    .insert(update.key.clone());
+                                // 一行一张卡片，和依赖列表同一套外观：用状态点表示
+                                // 「这次更新它 / 跳过它」，点整卡切换（和依赖行一致）。
+                                let row = dependency_frame(palette)
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            // ---- 状态点：实心 = 会更新，空心 = 跳过 ----
+                                            let (dot_rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(8.0, 8.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            let dot = if checked {
+                                                palette.ok
                                             } else {
-                                                self.mods_updates_checked.remove(&update.key);
-                                            }
-                                        }
+                                                palette.text_disabled
+                                            };
+                                            ui.painter().circle_filled(dot_rect.center(), 4.0, dot);
+                                            ui.add_space(theme::SPACE_1);
 
-                                        // 图标（没有就用首字母占位），和已安装页一致。
-                                        let (icon_rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(20.0, 20.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        match icon.as_ref() {
-                                            Some(texture) => {
-                                                ui.painter().image(
-                                                    texture.id(),
-                                                    icon_rect,
-                                                    egui::Rect::from_min_max(
-                                                        egui::pos2(0.0, 0.0),
-                                                        egui::pos2(1.0, 1.0),
-                                                    ),
-                                                    egui::Color32::WHITE,
-                                                );
-                                            }
-                                            None => {
-                                                ui.painter().rect_filled(
-                                                    icon_rect,
-                                                    egui::CornerRadius::same(4),
-                                                    theme::blend(palette.panel, palette.text, 0.10),
-                                                );
-                                            }
-                                        }
-                                        ui.add_space(theme::SPACE_2);
-
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 2.0;
-                                            ui.label(
-                                                egui::RichText::new(&title)
-                                                    .size(theme::FONT_BODY)
-                                                    .strong()
-                                                    .color(palette.text),
+                                            // 图标（没有就用首字母占位），和已安装页一致。
+                                            let (icon_rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(20.0, 20.0),
+                                                egui::Sense::hover(),
                                             );
-                                            // 文件名 → 新版本号 + 体积。
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "{display}  →  {new_part}"
-                                                ))
-                                                .size(theme::FONT_SMALL)
-                                                .color(palette.text_dim),
-                                            );
-                                        });
+                                            match icon.as_ref() {
+                                                Some(texture) => {
+                                                    ui.painter().image(
+                                                        texture.id(),
+                                                        icon_rect,
+                                                        egui::Rect::from_min_max(
+                                                            egui::pos2(0.0, 0.0),
+                                                            egui::pos2(1.0, 1.0),
+                                                        ),
+                                                        egui::Color32::WHITE,
+                                                    );
+                                                }
+                                                None => {
+                                                    ui.painter().rect_filled(
+                                                        icon_rect,
+                                                        egui::CornerRadius::same(4),
+                                                        theme::blend(
+                                                            palette.panel,
+                                                            palette.text,
+                                                            0.10,
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                            ui.add_space(theme::SPACE_2);
 
-                                        // 新版本类型（正式版/测试版）贴右，和别处一致。
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 2.0;
                                                 ui.label(
-                                                    egui::RichText::new(update.latest.kind_label())
+                                                    egui::RichText::new(&title)
+                                                        .size(theme::FONT_BODY)
+                                                        .strong()
+                                                        .color(palette.text),
+                                                );
+                                                // 只报「会换成哪个版本」；旧的文件名和体积
+                                                // 在更新列表里没有决策价值。
+                                                ui.label(
+                                                    egui::RichText::new(&update.latest.name)
                                                         .size(theme::FONT_SMALL)
                                                         .color(palette.text_dim),
                                                 );
-                                            },
-                                        );
-                                    });
-                                });
+                                            });
+                                        });
+                                    })
+                                    .response;
+
+                                // 整卡点击切换「更新 / 跳过」，安装进行中不给点。
+                                if !self.mods_updates_running {
+                                    let response = row.interact(egui::Sense::click());
+                                    if response.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if response.clicked() {
+                                        checked = !checked;
+                                        if checked {
+                                            self.mods_updates_checked.insert(update.key.clone());
+                                        } else {
+                                            self.mods_updates_checked.remove(&update.key);
+                                        }
+                                    }
+                                    // 悬停提示：告诉用户这里的点是「更新/跳过」。
+                                    let hint = if checked {
+                                        "点一下跳过这个更新"
+                                    } else {
+                                        "点一下更新这个模组"
+                                    };
+                                    response.on_hover_text(hint);
+                                }
 
                                 if let Some(status) = self.mods_updates_status.get(&update.key) {
                                     ui.label(
