@@ -848,6 +848,12 @@ impl GuiApp {
         let children = dep.pending_children.clone();
         kept.insert(project_id, out.len());
         out.push(dep);
+        // 不装的依赖不展开子层：它们不会进安装清单，列出来只是白占地方、还挡视线。
+        // 勾上之后下一次摊平自然会重新展开（子层的声明一直留在 `spec.children` 里，
+        // 所以这个折叠只是「不显示」，不是丢数据）。
+        if !want {
+            return;
+        }
         for child in children {
             let forced = child.forced_wanted;
             let child = Self::dep_placeholder(&child);
@@ -1389,6 +1395,80 @@ mod tests {
                 ["child-req", "child-opt"],
                 "子层内部也必选优先，但仍在父级下面"
             );
+        }
+    }
+
+    /// 不安装的依赖要折叠子层；勾上之后再展开。
+    mod dep_collapse {
+        use crate::core::market::{DepSpec, DependencyKind, MarketPlatform};
+        use crate::gui::app::{DepNode, GuiApp, InstallState, RuntimeDeps};
+        use crate::gui::theme::ThemePreference;
+        use crate::{Config, Paths};
+
+        fn temp_paths(tag: &str) -> Paths {
+            let root = std::env::temp_dir()
+                .join(format!("mc-launcher-collapse-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("data")).unwrap();
+            std::fs::create_dir_all(root.join("config")).unwrap();
+            Paths {
+                config_dir: root.join("config"),
+                data_dir: root.join("data"),
+            }
+        }
+
+        fn spec(id: &str, kind: DependencyKind) -> DepSpec {
+            DepSpec {
+                project_id: id.to_owned(),
+                kind,
+                version_id: None,
+                children: Vec::new(),
+                forced_wanted: None,
+            }
+        }
+
+        /// 造一个「父级（可选/必须）+ 一个必须子依赖」的树，摊平后取所有行的 id。
+        fn flattened_ids(parent_kind: DependencyKind) -> Vec<String> {
+            let (deps, _commands, _events) = RuntimeDeps::headless();
+            let mut app = GuiApp::with_context(
+                eframe::egui::Context::default(),
+                temp_paths("tree"),
+                Config::default(),
+                ThemePreference::Dark,
+                deps,
+            );
+            let mut parent = spec("parent", parent_kind);
+            parent.children = vec![spec("child", DependencyKind::Required)];
+            app.market_install = Some(InstallState {
+                title: "t".to_owned(),
+                platform: MarketPlatform::Modrinth,
+                project_id: "main".to_owned(),
+                deps_request: 1,
+                deps_tree: vec![DepNode { spec: parent }],
+                ..Default::default()
+            });
+            app.sync_deps();
+            app.market_install
+                .as_ref()
+                .expect("弹层还在")
+                .deps
+                .iter()
+                .map(|dep| dep.project_id.clone())
+                .collect()
+        }
+
+        #[test]
+        fn excluded_parent_hides_its_children() {
+            // 可选依赖默认不装 → 它的子依赖不该占位置。
+            let ids = flattened_ids(DependencyKind::Optional);
+            assert_eq!(ids, ["parent"], "不装的父级应当把子层收起来");
+        }
+
+        #[test]
+        fn included_parent_shows_its_children() {
+            // 必须依赖默认装 → 子层照常展开。
+            let ids = flattened_ids(DependencyKind::Required);
+            assert_eq!(ids, ["parent", "child"], "会装的父级要展开子层");
         }
     }
 
