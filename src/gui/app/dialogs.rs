@@ -575,6 +575,9 @@ impl GuiApp {
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
+                                            // 图标 24px 比控件高矮，先钉住行高再放右对齐块，
+                                            // 否则左侧元素会被顶到上边、看着没居中。
+                                            ui.set_min_height(theme::CONTROL_HEIGHT);
                                             // ---- 状态点：实心 = 会更新，空心 = 跳过 ----
                                             let (dot_rect, _) = ui.allocate_exact_size(
                                                 egui::vec2(8.0, 8.0),
@@ -590,7 +593,7 @@ impl GuiApp {
 
                                             // 图标（没有就用首字母占位），和已安装页一致。
                                             let (icon_rect, _) = ui.allocate_exact_size(
-                                                egui::vec2(20.0, 20.0),
+                                                egui::vec2(24.0, 24.0),
                                                 egui::Sense::hover(),
                                             );
                                             match icon.as_ref() {
@@ -619,22 +622,47 @@ impl GuiApp {
                                             }
                                             ui.add_space(theme::SPACE_2);
 
-                                            ui.vertical(|ui| {
-                                                ui.spacing_mut().item_spacing.y = 2.0;
+                                        // 单行：左边项目名，右边新版本号（贴右收口）。
+                                        let version_text = &update.latest.name;
+                                        let version_width = ui
+                                            .painter()
+                                            .layout_no_wrap(
+                                                version_text.clone(),
+                                                egui::FontId::proportional(theme::FONT_SMALL),
+                                                palette.text_dim,
+                                            )
+                                            .size()
+                                            .x;
+                                        let title_width = (ui.available_width()
+                                            - version_width
+                                            - theme::SPACE_4 * 2.0)
+                                            .max(60.0);
+                                        let shown_title = crate::gui::pages::tasks::fit_text(
+                                            ui,
+                                            &title,
+                                            egui::FontId::proportional(theme::FONT_BODY),
+                                            palette.text,
+                                            title_width,
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&shown_title)
+                                                    .size(theme::FONT_BODY)
+                                                    .strong()
+                                                    .color(palette.text),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
                                                 ui.label(
-                                                    egui::RichText::new(&title)
-                                                        .size(theme::FONT_BODY)
-                                                        .strong()
-                                                        .color(palette.text),
-                                                );
-                                                // 只报「会换成哪个版本」；旧的文件名和体积
-                                                // 在更新列表里没有决策价值。
-                                                ui.label(
-                                                    egui::RichText::new(&update.latest.name)
+                                                    egui::RichText::new(version_text)
                                                         .size(theme::FONT_SMALL)
                                                         .color(palette.text_dim),
                                                 );
-                                            });
+                                            },
+                                        );
                                         });
                                     })
                                     .response;
