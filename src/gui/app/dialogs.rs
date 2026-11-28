@@ -290,10 +290,9 @@ impl GuiApp {
                         ui.add_space(theme::SPACE_2);
                         // 列表：每条依赖一行，所有行等宽对齐，版本下拉靠右收口。
                         // （两列网格里长短卡片会被内容撑成不同宽度，看着像拼图。）
+                        // 卡片间距只由 `item_spacing` 决定（全局 SPACE_2 = 8px），
+                        // 这里**不要**再 `add_space`：两者会叠加，实测变成 16px。
                         for (dep_index, dep) in state.deps.iter().enumerate() {
-                            if dep_index > 0 {
-                                ui.add_space(theme::SPACE_2);
-                            }
                             dependency_row(
                                 ui,
                                 palette,
@@ -1426,8 +1425,12 @@ fn version_dropdown(
         // 这次点击自然落回整卡，该切装/不装的切换、该无反应的无反应。
         return;
     }
-    // 用项目 id 做 id：行顺序变了也不会串到别的依赖上。
-    let id = ui.scope_id().with(("dep_version", dep.project_id.as_str()));
+    // id 里带上项目 id 与行下标：前者让顺序变化时下拉不会串到别的依赖上，
+    // 后者保证同一个项目 id 出现两次（理论上不该有）时也不会 id 冲突——
+    // 冲突会让 egui 画出一条调试警告，并把 🔥 塞进界面。
+    let id = ui
+        .scope_id()
+        .with(("dep_version", dep.project_id.as_str(), dep_index));
     let response = ui.interact(rect, id, egui::Sense::click());
     let response = response.on_hover_text(label);
     if response.hovered() {
@@ -1741,6 +1744,67 @@ mod tests {
                 harness.state().pick,
                 Some((0, 1)),
                 "点第二项应当报告 (依赖下标 0, 版本下标 1)"
+            );
+        }
+
+        /// 卡片间距只能由 `item_spacing` 决定。
+        ///
+        /// 之前这里既 `add_space(SPACE_2)` 又吃全局 `item_spacing = SPACE_2`，
+        /// 实测变成 16px（截图量出来的），和声明的 8px 对不上。这条测试直接量
+        /// 两行之间的实际间隙，谁再往里塞 `add_space` 就会失败。
+        #[test]
+        fn card_gap_is_item_spacing_only() {
+            use crate::gui::theme::{CONTROL_HEIGHT, SPACE_2};
+
+            let mut harness = Harness::new_ui_state(
+                |ui, out: &mut (f32, f32, f32)| {
+                    theme::install_fonts(ui.ctx());
+                    theme::apply(ui.ctx(), &theme::DARK);
+                    let dep = dep_with(true, true);
+                    let mut selections = vec![0usize; 1];
+                    let mut toggle = None;
+                    let mut pick = None;
+                    let first = dependency_row(
+                        ui,
+                        &theme::DARK,
+                        &dep,
+                        0,
+                        None,
+                        false,
+                        &mut selections,
+                        &mut toggle,
+                        &mut pick,
+                    )
+                    .expect("版本框应画出来");
+                    let second = dependency_row(
+                        ui,
+                        &theme::DARK,
+                        &dep,
+                        1,
+                        None,
+                        false,
+                        &mut selections,
+                        &mut toggle,
+                        &mut pick,
+                    )
+                    .expect("版本框应画出来");
+                    out.0 = first.center().y;
+                    out.1 = second.center().y;
+                    out.2 = ui.spacing().item_spacing.y;
+                },
+                (0.0, 0.0, 0.0),
+            );
+            harness.set_size(egui::vec2(600.0, 300.0));
+            harness.run();
+
+            let (first_y, second_y, spacing) = *harness.state();
+            // 行高 = 控件高 + 上下内边距（SPACE_2+2 各一边）+ 上下边框各 1px。
+            let row_height = CONTROL_HEIGHT + 2.0 * (SPACE_2 + 2.0) + 2.0;
+            let gap = (second_y - first_y) - row_height;
+            assert!(
+                (gap - spacing).abs() < 0.5,
+                "卡片间隙应等于 item_spacing（{spacing}），实际 {gap}；\
+                 是不是又在循环里加了 add_space？"
             );
         }
 
