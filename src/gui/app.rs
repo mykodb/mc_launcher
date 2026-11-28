@@ -578,12 +578,59 @@ pub struct GuiApp {
     socket: PathBuf,
     /// 后台线程用它唤醒重绘（元数据/图标流式到达时不再靠定时轮询）。
     ctx: egui::Context,
-    _lock: GuiLock,
+    /// 单实例锁：无窗口测试没有，`None`。
+    _lock: Option<GuiLock>,
+}
+
+/// 构造界面时需要从「外部世界」拿到的东西。
+///
+/// 拆出来是为了让 [`GuiApp::with_context`] 不依赖 eframe、也不自己起线程：
+/// 正式入口在这里塞真实的后台线程与托盘，测试塞桩（只留通道、不起线程）。
+pub struct RuntimeDeps {
+    /// 后台命令/事件通道。
+    pub bridge: super::bridge::Bridge,
+    /// 托盘图标句柄；没有 DBus 时是 `None`。
+    pub tray: Option<ksni::Handle<super::tray::Tray>>,
+    /// 托盘菜单发回来的信号。
+    pub tray_rx: Option<Receiver<super::tray::TraySignal>>,
+    /// 第二个实例把本实例唤醒的信号。
+    pub wake_rx: Receiver<()>,
+    /// 单实例锁；无窗口测试传 `None`。
+    pub lock: Option<GuiLock>,
+    /// 单实例 socket 路径（退出时通知用）。
+    pub socket: PathBuf,
+}
+
+#[cfg(debug_assertions)]
+impl RuntimeDeps {
+    /// 无窗口测试用：不连托盘、不拿单实例锁、不起后台线程。
+    ///
+    /// 返回的命令接收端可以直接断言「界面点了什么就发了什么」。
+    pub fn headless() -> (
+        Self,
+        tokio::sync::mpsc::UnboundedReceiver<crate::gui::events::Command>,
+    ) {
+        let (bridge, commands) = super::bridge::Bridge::headless();
+        let (_wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let deps = Self {
+            bridge,
+            tray: None,
+            tray_rx: None,
+            wake_rx,
+            lock: None,
+            socket: PathBuf::new(),
+        };
+        (deps, commands)
+    }
 }
 
 impl GuiApp {
+    /// 正式入口：从 eframe 拿到 egui context，起真实依赖，再交给 [`Self::with_context`]。
+    ///
+    /// 所有与「窗口系统」相关的东西都留在这里，构造本身不认 eframe——
+    /// 否则测试就没法构造整份界面状态（`eframe::CreationContext` 外部无法构造：
+    /// `IntegrationInfo` 没有 `Default`，`mock()` 是私有的）。
     #[allow(clippy::too_many_arguments)]
-    #[allow(unused_mut)]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         paths: Paths,
@@ -593,19 +640,49 @@ impl GuiApp {
         lock: GuiLock,
         wake_rx: Receiver<()>,
     ) -> Self {
-        theme::install_fonts(&cc.egui_ctx);
-        theme::apply(&cc.egui_ctx, theme_preference.palette());
-        // 默认 Shift+滚轮会被 egui 当成横向滚动；模组列表只有竖向，而 Shift 又要用来拖选，
-        // 于是拖选时滚轮会「失灵」。这里取消 Shift 的横滚含义，让它照常竖着滚。
-        cc.egui_ctx.options_mut(|options| {
-            options.input_options.horizontal_scroll_modifier = egui::Modifiers::NONE;
-        });
-
         let (tray_tx, tray_rx) = std::sync::mpsc::channel();
         let tray = super::tray::spawn(tray_tx);
         let tray_rx = tray.as_ref().map(|_| tray_rx);
 
         let bridge = super::bridge::spawn(cc.egui_ctx.clone(), paths.clone());
+        let deps = RuntimeDeps {
+            bridge,
+            tray,
+            tray_rx,
+            wake_rx,
+            lock: Some(lock),
+            socket,
+        };
+        Self::with_context(cc.egui_ctx.clone(), paths, config, theme_preference, deps)
+    }
+
+    /// 纯状态构造：只依赖一个 egui context，不起线程、不碰窗口系统。
+    ///
+    /// 字体与主题在这里安装，所以无窗口测试造出来的界面和真实界面外观一致。
+    #[allow(unused_mut)]
+    pub fn with_context(
+        egui_ctx: egui::Context,
+        paths: Paths,
+        config: Config,
+        theme_preference: ThemePreference,
+        deps: RuntimeDeps,
+    ) -> Self {
+        let RuntimeDeps {
+            bridge,
+            tray,
+            tray_rx,
+            wake_rx,
+            lock,
+            socket,
+        } = deps;
+
+        theme::install_fonts(&egui_ctx);
+        theme::apply(&egui_ctx, theme_preference.palette());
+        // 默认 Shift+滚轮会被 egui 当成横向滚动；模组列表只有竖向，而 Shift 又要用来拖选，
+        // 于是拖选时滚轮会「失灵」。这里取消 Shift 的横滚含义，让它照常竖着滚。
+        egui_ctx.options_mut(|options| {
+            options.input_options.horizontal_scroll_modifier = egui::Modifiers::NONE;
+        });
 
         let mut app = Self {
             palette: theme_preference.palette(),
@@ -734,7 +811,7 @@ impl GuiApp {
             relations_stale_sent: false,
             market_icon_failed: HashSet::new(),
             socket,
-            ctx: cc.egui_ctx.clone(),
+            ctx: egui_ctx,
             bridge,
             paths,
             _lock: lock,

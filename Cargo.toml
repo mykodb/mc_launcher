@@ -55,3 +55,6 @@ eframe = { version = "0.37", optional = true, default-features = false, features
 egui_extras = { version = "0.37", optional = true }
 opener = { version = "0.8", optional = true }
 ksni = { version = "0.2", optional = true, default-features = false }
+
+[dev-dependencies]
+egui_kittest = "0.37"

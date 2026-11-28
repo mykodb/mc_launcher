@@ -47,6 +47,24 @@ impl Bridge {
     }
 }
 
+impl Bridge {
+    /// 只建通道、不起后台线程：给无窗口测试用。
+    ///
+    /// 返回的接收端让测试直接看到界面发了什么命令，不需要真的跑 worker。
+    #[cfg(debug_assertions)]
+    pub(super) fn headless() -> (Self, tokio::sync::mpsc::UnboundedReceiver<Command>) {
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_evt_tx, evt_rx) = channel();
+        (
+            Self {
+                commands: cmd_tx,
+                events: evt_rx,
+            },
+            cmd_rx,
+        )
+    }
+}
+
 /// 把事件塞进 channel 并唤醒界面。
 #[derive(Clone)]
 pub(super) struct Emitter {
