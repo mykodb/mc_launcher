@@ -1950,6 +1950,47 @@ mod tests {
         /// 子依赖的卡片要**变窄并右移**（真嵌套），而不是卡片一样宽、只把内容挪进去。
         ///
         /// 版本框贴右对齐，所以卡片变窄时它整体左移：用它左右边的差值就能量出缩进。
+        /// 实测卡片高度，校验 `dependency_list_height` 里那条假设没跑偏。
+        ///
+        /// 那个函数按「卡片高 = 控件高 + 内边距 + 边框」推算行距；这里用真实渲染
+        /// 出来的高度对账，改了内边距/控件高而忘了同步公式时这条会先失败。
+        #[test]
+        fn card_height_matches_the_layout_formula() {
+            use crate::gui::theme::{CONTROL_HEIGHT, SPACE_2};
+
+            let mut harness = Harness::new_ui_state(
+                |ui, out: &mut f32| {
+                    theme::install_fonts(ui.ctx());
+                    theme::apply(ui.ctx(), &theme::DARK);
+                    let mut selections = vec![0usize; 1];
+                    let mut toggle = None;
+                    let mut pick = None;
+                    let row = dependency_row(
+                        ui,
+                        &theme::DARK,
+                        &dep_with(true, true),
+                        0,
+                        None,
+                        false,
+                        &mut selections,
+                        &mut toggle,
+                        &mut pick,
+                    );
+                    *out = row.card.height();
+                },
+                0.0,
+            );
+            harness.set_size(egui::vec2(600.0, 200.0));
+            harness.run();
+
+            let actual = *harness.state();
+            let expected = CONTROL_HEIGHT + 2.0 * (SPACE_2 + 2.0) + 2.0;
+            assert!(
+                (actual - expected).abs() < 0.5,
+                "卡片实测高 {actual}px，公式算是 {expected}px——`dependency_list_height` 要同步"
+            );
+        }
+
         #[test]
         fn nested_card_is_indented_not_full_width() {
             use crate::gui::theme::SPACE_4;
