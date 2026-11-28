@@ -292,19 +292,31 @@ impl GuiApp {
                         // （两列网格里长短卡片会被内容撑成不同宽度，看着像拼图。）
                         // 卡片间距只由 `item_spacing` 决定（全局 SPACE_2 = 8px），
                         // 这里**不要**再 `add_space`：两者会叠加，实测变成 16px。
-                        for (dep_index, dep) in state.deps.iter().enumerate() {
-                            dependency_row(
-                                ui,
-                                palette,
-                                dep,
-                                dep_index,
-                                icons.get(&dep.project_id),
-                                installing,
-                                &mut dep_selected_placeholder,
-                                &mut toggle_dep,
-                                &mut pick_dep,
-                            );
-                        }
+                        //
+                        // 依赖可能是长树（依赖的依赖再展开，动辄十几行）：这一块单独
+                        // 滚动，别把弹层顶出屏幕，也让「安装 / 取消」始终留在可见处。
+                        // 只滚列表本身，标题、版本选择与按钮都不动。
+                        let list_max =
+                            (ui.ctx().content_rect().height() * 0.32).clamp(120.0, 300.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("market_dependency_list")
+                            .max_height(list_max)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (dep_index, dep) in state.deps.iter().enumerate() {
+                                    dependency_row(
+                                        ui,
+                                        palette,
+                                        dep,
+                                        dep_index,
+                                        icons.get(&dep.project_id),
+                                        installing,
+                                        &mut dep_selected_placeholder,
+                                        &mut toggle_dep,
+                                        &mut pick_dep,
+                                    );
+                                }
+                            });
                     }
                     if state.installing {
                         ui.add_space(theme::SPACE_3);
