@@ -66,6 +66,273 @@ pub(super) fn platform_label(platform: &str) -> &'static str {
     }
 }
 
+/// 量一段文字在指定字体下的渲染宽度（用于把控件宽度对齐）。
+fn measure_text_width(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 {
+    ui.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(text.to_owned(), font, egui::Color32::WHITE)
+            .size()
+            .x
+    })
+}
+
+/// 表头：左边「已选 N 项 / 全选」，右边批量操作（启用 / 禁用 / 删除）。
+///
+/// 高度固定，选中与否、按钮出现都不改变这一行占位；窗口窄时拆成两行。
+fn header(ui: &mut egui::Ui, app: &mut GuiApp, palette: &theme::Palette, visible: &[&ModRow]) {
+    let visible_keys: HashSet<&str> = visible.iter().map(|row| row.key.as_str()).collect();
+    let gap = ui.spacing().item_spacing.x;
+    let small_font = egui::FontId::proportional(theme::FONT_SMALL);
+    let measure =
+        |ui: &egui::Ui, text: &str, font: egui::FontId| measure_text_width(ui, text, font);
+    let selected = app.mods_selected.len();
+    let hidden = app
+        .mods_selected
+        .iter()
+        .filter(|key| !visible_keys.contains(key.as_str()))
+        .count();
+    // 固定高度：选中/未选中、按钮出现与否都不改变这一行占位。
+    // 窗口窄时把「已选 N 项」和批量按钮拆成两行，避免压字。
+    let header_text = if selected > 0 {
+        let mut text = format!("已选 {selected} 项");
+        if hidden > 0 {
+            text.push_str(&format!("（其中 {hidden} 项被筛选隐藏）"));
+        }
+        text
+    } else {
+        String::new()
+    };
+    let buttons_width = 3.0
+        * (2.0 * ui.spacing().button_padding.x + measure(ui, "禁用", small_font.clone()))
+        + 3.0 * gap;
+    // 表头左侧常驻「全选 / 取消全选」，省得整页一行行勾。
+    let all_selected = visible
+        .iter()
+        .all(|row| app.mods_selected.contains(&row.key));
+    let select_all_text = if all_selected {
+        "取消全选"
+    } else {
+        "全选"
+    };
+    let select_all_width = theme::SPACE_3
+        + measure(ui, select_all_text, small_font.clone())
+        + 2.0 * ui.spacing().button_padding.x;
+    let label_width = select_all_width
+        + if selected > 0 {
+            gap + measure(ui, &header_text, small_font.clone())
+        } else {
+            0.0
+        };
+    let header_narrow =
+        selected > 0 && ui.available_width() < label_width + buttons_width + 2.0 * gap;
+    let draw_header_label = |ui: &mut egui::Ui, app: &mut GuiApp| {
+        ui.set_min_height(theme::CONTROL_HEIGHT_EMPHASIS);
+        if theme::text_button(ui, palette, select_all_text).clicked() {
+            if all_selected {
+                app.mods_selected
+                    .retain(|key| !visible_keys.contains(key.as_str()));
+            } else {
+                app.mods_selected
+                    .extend(visible_keys.iter().map(|key| (*key).to_owned()));
+            }
+            app.mods_anchor = None;
+        }
+        if selected > 0 {
+            ui.add_space(gap);
+            ui.label(
+                egui::RichText::new(&header_text)
+                    .size(theme::FONT_SMALL)
+                    .color(palette.text_dim),
+            );
+        }
+    };
+    let draw_header_buttons = |ui: &mut egui::Ui, app: &mut GuiApp| {
+        ui.set_min_height(theme::CONTROL_HEIGHT_EMPHASIS);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if selected == 0 {
+                return;
+            }
+            if theme::danger_button_small(ui, palette, "删除").clicked() {
+                app.request_mods_delete();
+            }
+            let keys: Vec<String> = app.mods_selected.iter().cloned().collect();
+            if theme::secondary_button(ui, palette, "禁用").clicked() {
+                app.set_mods_enabled(&keys, false);
+            }
+            if theme::secondary_button(ui, palette, "启用").clicked() {
+                app.set_mods_enabled(&keys, true);
+            }
+        });
+    };
+    if header_narrow {
+        let width = ui.available_width();
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, theme::CONTROL_HEIGHT_EMPHASIS),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| draw_header_label(ui, app),
+        );
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, theme::CONTROL_HEIGHT_EMPHASIS),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| draw_header_buttons(ui, app),
+        );
+    } else {
+        let width = ui.available_width();
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, theme::CONTROL_HEIGHT_EMPHASIS),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                draw_header_label(ui, app);
+                draw_header_buttons(ui, app);
+            },
+        );
+    }
+}
+
+/// 工具栏：搜索框 + 状态筛选胶囊 + 右边的刷新 / 重复 / 更新。
+///
+/// 窗口窄时拆成多行，避免控件互相压字；每行高度固定，切换筛选时工具栏不上下跳。
+fn toolbar(ui: &mut egui::Ui, app: &mut GuiApp, palette: &theme::Palette) {
+    let mut query = app.content_filter.clone();
+    let gap = ui.spacing().item_spacing.x;
+    let small_font = egui::FontId::proportional(theme::FONT_SMALL);
+    let measure = |ui: &egui::Ui, text: &str, font: egui::FontId| -> f32 {
+        ui.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(text.to_owned(), font, egui::Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    let chips_width: f32 = ModsFilter::ALL
+        .iter()
+        .map(|filter| measure(ui, filter.label(), small_font.clone()) + 2.0 * theme::SPACE_2)
+        .sum::<f32>()
+        + gap * (ModsFilter::ALL.len() as f32 - 1.0);
+    // 三个文字按钮各有自己的左右内边距，宽度要按「文字 + 2×padding」逐个算。
+    let button_pad = 2.0 * ui.spacing().button_padding.x;
+    let right_width = measure(ui, "刷新", small_font.clone())
+        + gap
+        + measure(ui, "重复", small_font.clone())
+        + gap
+        + measure(ui, "更新", small_font.clone())
+        + 3.0 * button_pad;
+    let clear_width = if query.is_empty() {
+        0.0
+    } else {
+        measure(ui, "清除", small_font.clone()) + 2.0 * ui.spacing().button_padding.x + gap
+    };
+    // 窗口窄（侧栏/任务抽屉都开着）时一行放不下，拆成两行，别让控件互相压字。
+    const SEARCH_MIN: f32 = 160.0;
+    let single_need = chips_width + right_width + clear_width + 3.0 * gap + SEARCH_MIN;
+    let narrow = ui.available_width() < single_need;
+    let draw_filters = |ui: &mut egui::Ui, app: &mut GuiApp| {
+        for filter in ModsFilter::ALL {
+            if components::chip(ui, palette, filter.label(), app.mods_filter == filter) {
+                app.mods_filter = filter;
+            }
+        }
+    };
+    let draw_refresh = |ui: &mut egui::Ui, app: &mut GuiApp| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::text_button(ui, palette, "刷新").clicked() {
+                app.rescan_mods();
+            }
+            if theme::text_button(ui, palette, "重复").clicked() {
+                app.mods_duplicates_open = true;
+            }
+            let update_label = if app.mods_updates_loading {
+                "更新中…"
+            } else {
+                "更新"
+            };
+            let update_hint = if app.mods_updates_loading {
+                "正在检查更新，进度在任务栏里".to_owned()
+            } else if !app.mods_updates.is_empty() {
+                format!("{} 个模组可更新", app.mods_updates.len())
+            } else {
+                match app.mods_updates_age() {
+                    Some(age) => format!(
+                        "上次检查 {}，再点会复用结果",
+                        crate::gui::tasks::format_duration_ago(age)
+                    ),
+                    None => "检查已安装模组有没有新版本".to_owned(),
+                }
+            };
+            let update_clicked = theme::text_button(ui, palette, update_label)
+                .on_hover_text(update_hint)
+                .clicked();
+            if update_clicked && !app.mods_updates_loading {
+                // 开弹窗 + 按需起检查任务（5 分钟内复用上次结果，不重复联网）。
+                app.open_mod_updates();
+            }
+        });
+    };
+
+    // 固定每行高度：切换筛选/出现「清除」时工具栏不上下跳。
+    // 单行放不下时拆成多行：先搜索 + 清除，再筛选胶囊，计数/刷新放最后一行。
+    let toolbar_row = egui::vec2(ui.available_width(), theme::CONTROL_HEIGHT_EMPHASIS);
+    if narrow {
+        let width = ui.available_width();
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, theme::CONTROL_HEIGHT_EMPHASIS),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let search_width = (ui.available_width() - clear_width).max(120.0);
+                ui.add_sized(
+                    [search_width, theme::CONTROL_HEIGHT],
+                    egui::TextEdit::singleline(&mut query).hint_text("搜索名称、id 或文件名"),
+                );
+                if !query.is_empty() && theme::text_button(ui, palette, "清除").clicked() {
+                    query.clear();
+                }
+            },
+        );
+        let chips_and_refresh = ui.available_width() >= chips_width + right_width + 2.0 * gap;
+        let width = ui.available_width();
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, theme::CONTROL_HEIGHT_EMPHASIS),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                draw_filters(ui, app);
+                if chips_and_refresh {
+                    draw_refresh(ui, app);
+                }
+            },
+        );
+        if !chips_and_refresh {
+            let width = ui.available_width();
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, theme::CONTROL_HEIGHT_EMPHASIS),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| draw_refresh(ui, app),
+            );
+        }
+    } else {
+        ui.allocate_ui_with_layout(
+            toolbar_row,
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let search_width =
+                    (ui.available_width() - chips_width - right_width - clear_width - 3.0 * gap)
+                        .max(SEARCH_MIN);
+                ui.add_sized(
+                    [search_width, theme::CONTROL_HEIGHT],
+                    egui::TextEdit::singleline(&mut query).hint_text("搜索名称、id 或文件名"),
+                );
+                if !query.is_empty() && theme::text_button(ui, palette, "清除").clicked() {
+                    query.clear();
+                }
+                draw_filters(ui, app);
+                draw_refresh(ui, app);
+            },
+        );
+    }
+    if query != app.content_filter {
+        app.content_filter = query.clone();
+    }
+}
+
 /// 归并「重复的模组」，返回每组在 `rows` 里的下标（组内按出现顺序，组间按首项排序）。
 ///
 /// 两种重复都要算：
@@ -316,145 +583,7 @@ pub(super) fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.spacing_mut().item_spacing.y = theme::SPACE_1;
 
     // 2. 一行工具栏：搜索 + 状态筛选 + 计数 / 刷新。
-    let mut query = app.content_filter.clone();
-    let gap = ui.spacing().item_spacing.x;
-    let small_font = egui::FontId::proportional(theme::FONT_SMALL);
-    let measure = |ui: &egui::Ui, text: &str, font: egui::FontId| -> f32 {
-        ui.fonts_mut(|fonts| {
-            fonts
-                .layout_no_wrap(text.to_owned(), font, egui::Color32::WHITE)
-                .size()
-                .x
-        })
-    };
-    let chips_width: f32 = ModsFilter::ALL
-        .iter()
-        .map(|filter| measure(ui, filter.label(), small_font.clone()) + 2.0 * theme::SPACE_2)
-        .sum::<f32>()
-        + gap * (ModsFilter::ALL.len() as f32 - 1.0);
-    // 三个文字按钮各有自己的左右内边距，宽度要按「文字 + 2×padding」逐个算。
-    let button_pad = 2.0 * ui.spacing().button_padding.x;
-    let right_width = measure(ui, "刷新", small_font.clone())
-        + gap
-        + measure(ui, "重复", small_font.clone())
-        + gap
-        + measure(ui, "更新", small_font.clone())
-        + 3.0 * button_pad;
-    let clear_width = if query.is_empty() {
-        0.0
-    } else {
-        measure(ui, "清除", small_font.clone()) + 2.0 * ui.spacing().button_padding.x + gap
-    };
-    // 窗口窄（侧栏/任务抽屉都开着）时一行放不下，拆成两行，别让控件互相压字。
-    const SEARCH_MIN: f32 = 160.0;
-    let single_need = chips_width + right_width + clear_width + 3.0 * gap + SEARCH_MIN;
-    let narrow = ui.available_width() < single_need;
-    let draw_filters = |ui: &mut egui::Ui, app: &mut GuiApp| {
-        for filter in ModsFilter::ALL {
-            if components::chip(ui, palette, filter.label(), app.mods_filter == filter) {
-                app.mods_filter = filter;
-            }
-        }
-    };
-    let draw_refresh = |ui: &mut egui::Ui, app: &mut GuiApp| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if theme::text_button(ui, palette, "刷新").clicked() {
-                app.rescan_mods();
-            }
-            if theme::text_button(ui, palette, "重复").clicked() {
-                app.mods_duplicates_open = true;
-            }
-            let update_label = if app.mods_updates_loading {
-                "更新中…"
-            } else {
-                "更新"
-            };
-            let update_hint = if app.mods_updates_loading {
-                "正在检查更新，进度在任务栏里".to_owned()
-            } else if !app.mods_updates.is_empty() {
-                format!("{} 个模组可更新", app.mods_updates.len())
-            } else {
-                match app.mods_updates_age() {
-                    Some(age) => format!(
-                        "上次检查 {}，再点会复用结果",
-                        crate::gui::tasks::format_duration_ago(age)
-                    ),
-                    None => "检查已安装模组有没有新版本".to_owned(),
-                }
-            };
-            let update_clicked = theme::text_button(ui, palette, update_label)
-                .on_hover_text(update_hint)
-                .clicked();
-            if update_clicked && !app.mods_updates_loading {
-                // 开弹窗 + 按需起检查任务（5 分钟内复用上次结果，不重复联网）。
-                app.open_mod_updates();
-            }
-        });
-    };
-
-    // 固定每行高度：切换筛选/出现「清除」时工具栏不上下跳。
-    // 单行放不下时拆成多行：先搜索 + 清除，再筛选胶囊，计数/刷新放最后一行。
-    let toolbar_row = egui::vec2(ui.available_width(), theme::CONTROL_HEIGHT_EMPHASIS);
-    if narrow {
-        let width = ui.available_width();
-        ui.allocate_ui_with_layout(
-            egui::vec2(width, theme::CONTROL_HEIGHT_EMPHASIS),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                let search_width = (ui.available_width() - clear_width).max(120.0);
-                ui.add_sized(
-                    [search_width, theme::CONTROL_HEIGHT],
-                    egui::TextEdit::singleline(&mut query).hint_text("搜索名称、id 或文件名"),
-                );
-                if !query.is_empty() && theme::text_button(ui, palette, "清除").clicked() {
-                    query.clear();
-                }
-            },
-        );
-        let chips_and_refresh = ui.available_width() >= chips_width + right_width + 2.0 * gap;
-        let width = ui.available_width();
-        ui.allocate_ui_with_layout(
-            egui::vec2(width, theme::CONTROL_HEIGHT_EMPHASIS),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                draw_filters(ui, app);
-                if chips_and_refresh {
-                    draw_refresh(ui, app);
-                }
-            },
-        );
-        if !chips_and_refresh {
-            let width = ui.available_width();
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, theme::CONTROL_HEIGHT_EMPHASIS),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| draw_refresh(ui, app),
-            );
-        }
-    } else {
-        ui.allocate_ui_with_layout(
-            toolbar_row,
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                let search_width =
-                    (ui.available_width() - chips_width - right_width - clear_width - 3.0 * gap)
-                        .max(SEARCH_MIN);
-                ui.add_sized(
-                    [search_width, theme::CONTROL_HEIGHT],
-                    egui::TextEdit::singleline(&mut query).hint_text("搜索名称、id 或文件名"),
-                );
-                if !query.is_empty() && theme::text_button(ui, palette, "清除").clicked() {
-                    query.clear();
-                }
-                draw_filters(ui, app);
-                draw_refresh(ui, app);
-            },
-        );
-    }
-    if query != app.content_filter {
-        app.content_filter = query.clone();
-    }
-
+    toolbar(ui, app, palette);
     // 重复检查：同一个 mod id 多份、或同一模组从两个平台各装了一份。
     let duplicate_groups = duplicate_groups(&rows);
     // 跨平台归组依赖 `entry.cross`，而它是逐条异步查的、还可能因为早期「只比首位作者」
@@ -518,8 +647,6 @@ pub(super) fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
         theme::hint(ui, palette, "没有匹配的模组");
         return;
     }
-    let visible_keys: HashSet<&str> = visible.iter().map(|row| row.key.as_str()).collect();
-
     // 副标题按列对齐：版本 / mod id / 平台，宽度取当前可见行的最大值。
     let column_font = egui::FontId::proportional(theme::FONT_SMALL);
     let measure_text = |text: &str| -> f32 {
@@ -557,108 +684,7 @@ pub(super) fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
         .sum::<f32>()
         + slots_gap * (PLATFORM_SLOTS.len() as f32 - 1.0);
     // 5. 表头：选中计数 + 批量操作共用一行。
-    let selected = app.mods_selected.len();
-    let hidden = app
-        .mods_selected
-        .iter()
-        .filter(|key| !visible_keys.contains(key.as_str()))
-        .count();
-    // 固定高度：选中/未选中、按钮出现与否都不改变这一行占位。
-    // 窗口窄时把「已选 N 项」和批量按钮拆成两行，避免压字。
-    let header_text = if selected > 0 {
-        let mut text = format!("已选 {selected} 项");
-        if hidden > 0 {
-            text.push_str(&format!("（其中 {hidden} 项被筛选隐藏）"));
-        }
-        text
-    } else {
-        String::new()
-    };
-    let buttons_width = 3.0
-        * (2.0 * ui.spacing().button_padding.x + measure(ui, "禁用", small_font.clone()))
-        + 3.0 * gap;
-    // 表头左侧常驻「全选 / 取消全选」，省得整页一行行勾。
-    let all_selected = visible
-        .iter()
-        .all(|row| app.mods_selected.contains(&row.key));
-    let select_all_text = if all_selected {
-        "取消全选"
-    } else {
-        "全选"
-    };
-    let select_all_width = theme::SPACE_3
-        + measure(ui, select_all_text, small_font.clone())
-        + 2.0 * ui.spacing().button_padding.x;
-    let label_width = select_all_width
-        + if selected > 0 {
-            gap + measure(ui, &header_text, small_font.clone())
-        } else {
-            0.0
-        };
-    let header_narrow =
-        selected > 0 && ui.available_width() < label_width + buttons_width + 2.0 * gap;
-    let draw_header_label = |ui: &mut egui::Ui, app: &mut GuiApp| {
-        ui.set_min_height(theme::CONTROL_HEIGHT_EMPHASIS);
-        if theme::text_button(ui, palette, select_all_text).clicked() {
-            if all_selected {
-                app.mods_selected
-                    .retain(|key| !visible_keys.contains(key.as_str()));
-            } else {
-                app.mods_selected
-                    .extend(visible_keys.iter().map(|key| (*key).to_owned()));
-            }
-            app.mods_anchor = None;
-        }
-        if selected > 0 {
-            ui.add_space(gap);
-            ui.label(
-                egui::RichText::new(&header_text)
-                    .size(theme::FONT_SMALL)
-                    .color(palette.text_dim),
-            );
-        }
-    };
-    let draw_header_buttons = |ui: &mut egui::Ui, app: &mut GuiApp| {
-        ui.set_min_height(theme::CONTROL_HEIGHT_EMPHASIS);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if selected == 0 {
-                return;
-            }
-            if theme::danger_button_small(ui, palette, "删除").clicked() {
-                app.request_mods_delete();
-            }
-            let keys: Vec<String> = app.mods_selected.iter().cloned().collect();
-            if theme::secondary_button(ui, palette, "禁用").clicked() {
-                app.set_mods_enabled(&keys, false);
-            }
-            if theme::secondary_button(ui, palette, "启用").clicked() {
-                app.set_mods_enabled(&keys, true);
-            }
-        });
-    };
-    if header_narrow {
-        let width = ui.available_width();
-        ui.allocate_ui_with_layout(
-            egui::vec2(width, theme::CONTROL_HEIGHT_EMPHASIS),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| draw_header_label(ui, app),
-        );
-        ui.allocate_ui_with_layout(
-            egui::vec2(width, theme::CONTROL_HEIGHT_EMPHASIS),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| draw_header_buttons(ui, app),
-        );
-    } else {
-        let width = ui.available_width();
-        ui.allocate_ui_with_layout(
-            egui::vec2(width, theme::CONTROL_HEIGHT_EMPHASIS),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                draw_header_label(ui, app);
-                draw_header_buttons(ui, app);
-            },
-        );
-    }
+    header(ui, app, palette, &visible);
     // 6. 行列表：自绘，行内有点击 / 复选框 / 开关三个热区。
     let mut clicks: Vec<(usize, bool)> = Vec::new(); // (可见下标, shift)
     let mut toggles: Vec<(String, bool)> = Vec::new();
