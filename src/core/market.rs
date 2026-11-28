@@ -778,6 +778,148 @@ impl MarketVersion {
     }
 }
 
+/// 把 Modrinth `/v2/project/{id}/version` 的响应数组转成 [`MarketVersion`]。
+///
+/// 抽成纯函数是为了能拿真实响应样本直接断言：原本它内联在 [`project_versions`]
+/// 的 async 流程里，除了联网没有任何执行路径，等于没有覆盖。
+fn parse_modrinth_versions(list: &[serde_json::Value]) -> Vec<MarketVersion> {
+    list.iter()
+        .filter_map(|version| {
+            let files = version.get("files")?.as_array()?;
+            let file = files
+                .iter()
+                .find(|file| file.get("primary").and_then(|v| v.as_bool()) == Some(true))
+                .or_else(|| files.first())?;
+            Some(MarketVersion {
+                id: version.get("id")?.as_str()?.to_owned(),
+                name: version
+                    .get("version_number")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                kind: version
+                    .get("version_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("release")
+                    .to_owned(),
+                published: version
+                    .get("date_published")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                file_name: file.get("filename")?.as_str()?.to_owned(),
+                download_url: file.get("url")?.as_str()?.to_owned(),
+                sha1: file
+                    .get("hashes")
+                    .and_then(|hashes| hashes.get("sha1"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                file_size: file.get("size").and_then(|v| v.as_u64()),
+                dependencies: version
+                    .get("dependencies")
+                    .and_then(|v| v.as_array())
+                    .map(|deps| {
+                        deps.iter()
+                            .filter_map(|dep| {
+                                let project_id = dep.get("project_id")?.as_str()?.to_owned();
+                                let kind = DependencyKind::from_modrinth(
+                                    dep.get("dependency_type").and_then(|v| v.as_str()),
+                                )?;
+                                Some(MarketDependency {
+                                    project_id,
+                                    kind,
+                                    version_id: dep
+                                        .get("version_id")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_owned),
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+/// 把 CurseForge `/v1/mods/{id}/files` 响应里的 `data` 数组转成 [`MarketVersion`]。
+///
+/// 与 [`parse_modrinth_versions`] 同因抽出。注意 CurseForge 的 `downloadUrl`
+/// 可能为空（作者关闭了第三方分发），那种文件直接跳过。
+fn parse_curseforge_versions(list: &[serde_json::Value]) -> Vec<MarketVersion> {
+    list.iter()
+        .filter_map(|file| {
+            let kind = match file.get("releaseType").and_then(|v| v.as_u64()) {
+                Some(2) => "beta",
+                Some(3) => "alpha",
+                _ => "release",
+            };
+            let sha1 = file
+                .get("hashes")
+                .and_then(|hashes| hashes.as_array())
+                .and_then(|hashes| {
+                    hashes
+                        .iter()
+                        .find(|hash| hash.get("algo").and_then(|v| v.as_u64()) == Some(1))
+                })
+                .and_then(|hash| hash.get("value"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            Some(MarketVersion {
+                id: file.get("id")?.as_u64()?.to_string(),
+                name: file
+                    .get("displayName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                kind: kind.to_owned(),
+                published: file
+                    .get("fileDate")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                file_name: file.get("fileName")?.as_str()?.to_owned(),
+                download_url: file
+                    .get("downloadUrl")
+                    .and_then(|v| v.as_str())
+                    .filter(|url| !url.is_empty())?
+                    .to_owned(),
+                sha1,
+                file_size: file.get("fileLength").and_then(|v| v.as_u64()),
+                dependencies: file
+                    .get("dependencies")
+                    .and_then(|v| v.as_array())
+                    .map(|deps| {
+                        deps.iter()
+                            .filter_map(|dep| {
+                                let project_id =
+                                    dep.get("modId").and_then(|v| v.as_u64())?.to_string();
+                                let kind = DependencyKind::from_curseforge(
+                                    dep.get("relationType").and_then(|v| v.as_u64()),
+                                )?;
+                                Some(MarketDependency {
+                                    project_id,
+                                    kind,
+                                    version_id: dep
+                                        .get("fileId")
+                                        .and_then(|v| v.as_u64())
+                                        .map(|id| id.to_string()),
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+/// 版本排序：新的排前面。
+///
+/// 两个平台的接口基本已经这样排，这里兜底保证「下拉里第一项就是最新版」这个
+/// 前提；主版本和依赖的默认选中都依赖它。
+fn sort_versions_newest_first(versions: &mut [MarketVersion]) {
+    versions.sort_by(|a, b| b.published.cmp(&a.published));
+}
+
 /// 拉一个项目在当前实例版本 + 加载器下可用的版本列表。
 pub async fn project_versions(
     platform: MarketPlatform,
@@ -812,63 +954,7 @@ pub async fn project_versions(
             let list: Vec<serde_json::Value> = serde_json::from_str(&body).with_context(|| {
                 format!("bad version list body: {}", &body[..body.len().min(200)])
             })?;
-            list.iter()
-                .filter_map(|version| {
-                    let files = version.get("files")?.as_array()?;
-                    let file = files
-                        .iter()
-                        .find(|file| file.get("primary").and_then(|v| v.as_bool()) == Some(true))
-                        .or_else(|| files.first())?;
-                    Some(MarketVersion {
-                        id: version.get("id")?.as_str()?.to_owned(),
-                        name: version
-                            .get("version_number")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_owned(),
-                        kind: version
-                            .get("version_type")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("release")
-                            .to_owned(),
-                        published: version
-                            .get("date_published")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_owned),
-                        file_name: file.get("filename")?.as_str()?.to_owned(),
-                        download_url: file.get("url")?.as_str()?.to_owned(),
-                        sha1: file
-                            .get("hashes")
-                            .and_then(|hashes| hashes.get("sha1"))
-                            .and_then(|v| v.as_str())
-                            .map(str::to_owned),
-                        file_size: file.get("size").and_then(|v| v.as_u64()),
-                        dependencies: version
-                            .get("dependencies")
-                            .and_then(|v| v.as_array())
-                            .map(|deps| {
-                                deps.iter()
-                                    .filter_map(|dep| {
-                                        let project_id =
-                                            dep.get("project_id")?.as_str()?.to_owned();
-                                        let kind = DependencyKind::from_modrinth(
-                                            dep.get("dependency_type").and_then(|v| v.as_str()),
-                                        )?;
-                                        Some(MarketDependency {
-                                            project_id,
-                                            kind,
-                                            version_id: dep
-                                                .get("version_id")
-                                                .and_then(|v| v.as_str())
-                                                .map(str::to_owned),
-                                        })
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default(),
-                    })
-                })
-                .collect::<Vec<_>>()
+            parse_modrinth_versions(&list)
         }
         MarketPlatform::CurseForge => {
             let mut params: Vec<(String, String)> = vec![
@@ -898,83 +984,15 @@ pub async fn project_versions(
             let value: serde_json::Value = serde_json::from_str(&body).with_context(|| {
                 format!("bad version list body: {}", &body[..body.len().min(200)])
             })?;
-            value
+            let list = value
                 .get("data")
                 .and_then(|data| data.as_array())
-                .map(|list| {
-                    list.iter()
-                        .filter_map(|file| {
-                            let kind = match file.get("releaseType").and_then(|v| v.as_u64()) {
-                                Some(2) => "beta",
-                                Some(3) => "alpha",
-                                _ => "release",
-                            };
-                            let sha1 = file
-                                .get("hashes")
-                                .and_then(|hashes| hashes.as_array())
-                                .and_then(|hashes| {
-                                    hashes.iter().find(|hash| {
-                                        hash.get("algo").and_then(|v| v.as_u64()) == Some(1)
-                                    })
-                                })
-                                .and_then(|hash| hash.get("value"))
-                                .and_then(|v| v.as_str())
-                                .map(str::to_owned);
-                            Some(MarketVersion {
-                                id: file.get("id")?.as_u64()?.to_string(),
-                                name: file
-                                    .get("displayName")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or_default()
-                                    .to_owned(),
-                                kind: kind.to_owned(),
-                                published: file
-                                    .get("fileDate")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_owned),
-                                file_name: file.get("fileName")?.as_str()?.to_owned(),
-                                download_url: file
-                                    .get("downloadUrl")
-                                    .and_then(|v| v.as_str())
-                                    .filter(|url| !url.is_empty())?
-                                    .to_owned(),
-                                sha1,
-                                file_size: file.get("fileLength").and_then(|v| v.as_u64()),
-                                dependencies: file
-                                    .get("dependencies")
-                                    .and_then(|v| v.as_array())
-                                    .map(|deps| {
-                                        deps.iter()
-                                            .filter_map(|dep| {
-                                                let project_id = dep
-                                                    .get("modId")
-                                                    .and_then(|v| v.as_u64())?
-                                                    .to_string();
-                                                let kind = DependencyKind::from_curseforge(
-                                                    dep.get("relationType")
-                                                        .and_then(|v| v.as_u64()),
-                                                )?;
-                                                Some(MarketDependency {
-                                                    project_id,
-                                                    kind,
-                                                    version_id: dep
-                                                        .get("fileId")
-                                                        .and_then(|v| v.as_u64())
-                                                        .map(|id| id.to_string()),
-                                                })
-                                            })
-                                            .collect::<Vec<_>>()
-                                    })
-                                    .unwrap_or_default(),
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            parse_curseforge_versions(list)
         }
     };
-    // 新的排前面（两个平台的接口基本已经这样排，这里兜底）。
-    versions.sort_by(|a, b| b.published.cmp(&a.published));
+    sort_versions_newest_first(&mut versions);
     Ok(versions)
 }
 
@@ -1909,78 +1927,357 @@ mod tests {
         assert_eq!(counts, [2, 1, 1, 1]);
     }
 
+    // ---- 解析层：直接用两个平台真实响应的形状喂给纯函数 ----
+    //
+    // 这两组样本按线上接口的形状写（Modrinth `/v2/project/{id}/version`、
+    // CurseForge `/v1/mods/{id}/files`），字段名/嵌套和真实响应一致；
+    // 解析函数的任何改名、漏字段、判断顺序变化都会被这里抓住。
+
+    /// Modrinth 版本响应样本：一个正式版，带主文件与四种依赖。
+    fn modrinth_sample() -> serde_json::Value {
+        serde_json::json!([{
+            "id": "SHdS0CCy",
+            "project_id": "AANobbMI",
+            "name": "Sodium 0.6.13",
+            "version_number": "mc1.21.1-0.6.13",
+            "version_type": "release",
+            "date_published": "2025-06-13T12:00:00.000000Z",
+            "files": [
+                {
+                    "hashes": {"sha1": "sources-sha1"},
+                    "url": "https://cdn.modrinth.com/data/AANobbMI/versions/SHdS0CCy/sodium-sources.jar",
+                    "filename": "sodium-sources.jar",
+                    "primary": false,
+                    "size": 100
+                },
+                {
+                    "hashes": {"sha1": "abc123sha1", "sha512": "def456sha512"},
+                    "url": "https://cdn.modrinth.com/data/AANobbMI/versions/SHdS0CCy/sodium.jar",
+                    "filename": "sodium-fabric-0.6.13+mc1.21.1.jar",
+                    "primary": true,
+                    "size": 1234567
+                }
+            ],
+            "dependencies": [
+                {"version_id": null, "project_id": "P7dR8mSH", "dependency_type": "required"},
+                {"version_id": "YL57xq9Uv", "project_id": "YL57xq9U", "dependency_type": "optional"},
+                {"version_id": null, "project_id": "embed0001", "dependency_type": "embedded"},
+                {"version_id": null, "project_id": "conflict1", "dependency_type": "incompatible"},
+                {"version_id": null, "project_id": "weird0001", "dependency_type": "unknown-type"}
+            ]
+        }])
+    }
+
     #[test]
-    fn project_identity_shapes_match_both_platforms() {
-        // 依赖清单里只有 project_id，界面要显示人看得懂的名字和图标：
-        // Modrinth 的标题/图标在顶层 `title`、`icon_url`，CurseForge 在 `data.name`、`data.logo`。
-        let modrinth = serde_json::json!({
-            "id": "AANobbMI",
-            "slug": "sodium",
-            "title": "Sodium",
-            "icon_url": "https://cdn.modrinth.com/data/AANobbMI/icon.png",
-        });
+    fn modrinth_version_parses_real_response_shape() {
+        let raw = modrinth_sample();
+        let list = raw.as_array().expect("样本是数组");
+        let versions = parse_modrinth_versions(list);
+        assert_eq!(versions.len(), 1, "一个版本项应解析出一条");
+        let version = &versions[0];
+        assert_eq!(version.id, "SHdS0CCy");
+        assert_eq!(version.name, "mc1.21.1-0.6.13");
+        assert_eq!(version.kind, "release");
         assert_eq!(
-            modrinth.get("title").and_then(|v| v.as_str()),
-            Some("Sodium")
+            version.published.as_deref(),
+            Some("2025-06-13T12:00:00.000000Z")
         );
-        assert!(
-            modrinth
-                .get("icon_url")
-                .and_then(|v| v.as_str())
-                .is_some_and(|icon| icon.ends_with(".png"))
-        );
-        let curseforge = serde_json::json!({
-            "data": {
-                "id": 238222,
-                "name": "Just Enough Items (JEI)",
-                "slug": "jei",
-                "logo": { "thumbnailUrl": "https://edge.forgecdn.net/jei.png" }
-            }
-        });
+        assert_eq!(version.file_size, Some(1234567));
+        assert_eq!(version.sha1.as_deref(), Some("abc123sha1"));
+        assert!(version.download_url.ends_with("sodium.jar"));
+    }
+
+    #[test]
+    fn modrinth_version_prefers_primary_file() {
+        // 一个版本可能挂多个文件（主文件 + sources + dev），必须挑 primary 的那个，
+        // 否则会把 sources jar 当成模组装进 mods/。
+        let versions = parse_modrinth_versions(modrinth_sample().as_array().unwrap());
         assert_eq!(
-            curseforge
-                .get("data")
-                .and_then(|d| d.get("name"))
-                .and_then(|v| v.as_str()),
-            Some("Just Enough Items (JEI)")
-        );
-        assert_eq!(
-            curseforge
-                .get("data")
-                .and_then(|d| d.get("logo"))
-                .and_then(|l| l.get("thumbnailUrl"))
-                .and_then(|v| v.as_str()),
-            Some("https://edge.forgecdn.net/jei.png")
+            versions[0].file_name, "sodium-fabric-0.6.13+mc1.21.1.jar",
+            "应选 primary=true 的文件，而不是列表里第一个随便什么"
         );
     }
 
     #[test]
-    fn version_list_puts_newest_first() {
-        // 主版本和依赖的版本下拉都默认选「第一个正式版」，前提是新版排在最前面。
-        let mut versions = [
-            version_with_deps(vec![]), // v1, 2026-01-01
+    fn modrinth_dependency_types_are_mapped() {
+        let versions = parse_modrinth_versions(modrinth_sample().as_array().unwrap());
+        let deps = &versions[0].dependencies;
+        // 四种已知类型都要保留，未知类型（`unknown-type`）丢弃。
+        assert_eq!(deps.len(), 4, "未知依赖类型应被丢弃，其余四个保留");
+        assert_eq!(deps[0].project_id, "P7dR8mSH");
+        assert_eq!(deps[0].kind, DependencyKind::Required);
+        assert_eq!(deps[0].version_id, None);
+        assert_eq!(deps[1].project_id, "YL57xq9U");
+        assert_eq!(deps[1].kind, DependencyKind::Optional);
+        assert_eq!(deps[1].version_id.as_deref(), Some("YL57xq9Uv"));
+        assert_eq!(deps[2].kind, DependencyKind::Embedded);
+        assert_eq!(deps[3].kind, DependencyKind::Incompatible);
+    }
+
+    #[test]
+    fn modrinth_version_drops_entry_without_usable_file() {
+        // 没有 files / 没有 url / 没有 filename 的条目都装不了，直接跳过，
+        // 不能解析出一个 download_url 为空的 MarketVersion。
+        let list = serde_json::json!([
+            {"id": "no-files-version", "version_number": "1.0"},
             {
-                let mut older = version_with_deps(vec![]);
-                older.published = Some("2024-11-17T00:00:00Z".to_owned());
-                older
+                "id": "v-without-url",
+                "version_number": "2.0",
+                "files": [{"filename": "x.jar", "primary": true}]
             },
             {
-                let mut newer = version_with_deps(vec![]);
-                newer.published = Some("2026-06-13T00:00:00Z".to_owned());
-                newer
-            },
+                "id": "v-good",
+                "version_number": "3.0",
+                "date_published": "2026-01-01T00:00:00Z",
+                "files": [{
+                    "filename": "good.jar",
+                    "url": "https://example.invalid/good.jar",
+                    "primary": true
+                }]
+            }
+        ]);
+        let versions = parse_modrinth_versions(list.as_array().unwrap());
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].id, "v-good");
+    }
+
+    /// CurseForge 文件响应样本：`data` 数组里一个正式版，哈希里混着 md5 与 sha1。
+    fn curseforge_sample() -> serde_json::Value {
+        serde_json::json!({
+            "data": [{
+                "id": 5512345,
+                "displayName": "JEI 1.21.1",
+                "fileName": "jei-1.21.1-forge-19.2.20.jar",
+                "fileDate": "2025-05-01T10:00:00.000Z",
+                "fileLength": 987654,
+                "releaseType": 1,
+                "downloadUrl": "https://edge.forgecdn.net/files/5512/345/jei.jar",
+                "hashes": [
+                    {"value": "md5-value-should-be-ignored", "algo": 2},
+                    {"value": "sha1-value-to-keep", "algo": 1}
+                ],
+                "dependencies": [
+                    {"modId": 238222, "relationType": 3},
+                    {"modId": 306770, "relationType": 2},
+                    {"modId": 999001, "relationType": 1},
+                    {"modId": 999002, "relationType": 4}
+                ]
+            }]
+        })
+    }
+
+    #[test]
+    fn curseforge_version_parses_real_response_shape() {
+        let raw = curseforge_sample();
+        let list = raw.get("data").and_then(|d| d.as_array()).unwrap();
+        let versions = parse_curseforge_versions(list);
+        assert_eq!(versions.len(), 1);
+        let version = &versions[0];
+        // 数字 id 转成字符串，和 Modrinth 的 id 统一成 String。
+        assert_eq!(version.id, "5512345");
+        assert_eq!(version.name, "JEI 1.21.1");
+        // releaseType 1 -> release。
+        assert_eq!(version.kind, "release");
+        assert_eq!(version.file_size, Some(987654));
+        assert!(version.download_url.ends_with("jei.jar"));
+        // hashes 是数组且混着算法：必须挑 algo == 1（sha1），不能拿 md5。
+        assert_eq!(version.sha1.as_deref(), Some("sha1-value-to-keep"));
+    }
+
+    #[test]
+    fn curseforge_release_types_map_to_kinds() {
+        let list = serde_json::json!([
+            {"id": 1, "fileName": "a.jar", "downloadUrl": "https://x/a.jar", "releaseType": 1},
+            {"id": 2, "fileName": "b.jar", "downloadUrl": "https://x/b.jar", "releaseType": 2},
+            {"id": 3, "fileName": "c.jar", "downloadUrl": "https://x/c.jar", "releaseType": 3},
+            {"id": 4, "fileName": "d.jar", "downloadUrl": "https://x/d.jar"}
+        ]);
+        let versions = parse_curseforge_versions(list.as_array().unwrap());
+        let kinds: Vec<&str> = versions.iter().map(|v| v.kind.as_str()).collect();
+        // 缺省（没有 releaseType）按正式版处理。
+        assert_eq!(kinds, ["release", "beta", "alpha", "release"]);
+    }
+
+    #[test]
+    fn curseforge_version_skips_file_without_download_url() {
+        // 作者关闭第三方分发时 downloadUrl 为空串或缺失：装不了，跳过。
+        let list = serde_json::json!([
+            {"id": 10, "fileName": "blocked.jar", "downloadUrl": ""},
+            {"id": 11, "fileName": "missing.jar"},
+            {"id": 12, "fileName": "ok.jar", "downloadUrl": "https://x/ok.jar"}
+        ]);
+        let versions = parse_curseforge_versions(list.as_array().unwrap());
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].id, "12");
+    }
+
+    #[test]
+    fn curseforge_dependency_relation_types_are_mapped() {
+        let raw = curseforge_sample();
+        let list = raw.get("data").and_then(|d| d.as_array()).unwrap();
+        let versions = parse_curseforge_versions(list);
+        let deps = &versions[0].dependencies;
+        assert_eq!(deps.len(), 4);
+        // relationType: 1 内嵌 / 2 可选 / 3 必须 / 4 冲突。
+        assert_eq!(deps[0].project_id, "238222");
+        assert_eq!(deps[0].kind, DependencyKind::Required);
+        assert_eq!(deps[1].kind, DependencyKind::Optional);
+        assert_eq!(deps[2].kind, DependencyKind::Embedded);
+        assert_eq!(deps[3].kind, DependencyKind::Incompatible);
+    }
+
+    #[test]
+    fn sort_versions_puts_newest_first() {
+        // 直接测真实排序函数（原来是测试里复制一份 sort_by 再断言，等于没测）。
+        let mut versions = vec![
+            dt("2026-01-01T00:00:00Z"),
+            dt("2024-11-17T00:00:00Z"),
+            dt("2026-06-13T00:00:00Z"),
         ];
-        // 与 project_versions 末尾一致的排序规则：新的排前面。
-        versions.sort_by(|a, b| b.published.cmp(&a.published));
-        assert_eq!(versions.len(), 3);
-        assert!(
-            versions[0]
-                .published
-                .as_deref()
-                .unwrap_or_default()
-                .starts_with("2026-06"),
-            "第一项应是最新的 2026-06-13，实际是 {:?}",
-            versions[0].published
+        sort_versions_newest_first(&mut versions);
+        let dates: Vec<&str> = versions
+            .iter()
+            .map(|v| v.published.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            dates,
+            [
+                "2026-06-13T00:00:00Z",
+                "2026-01-01T00:00:00Z",
+                "2024-11-17T00:00:00Z"
+            ],
+            "版本下拉默认选第一项，它必须是最新的"
         );
+    }
+
+    #[test]
+    fn sort_versions_keeps_undated_last() {
+        // 接口偶尔不给 date_published：那种版本不能被排到最新版前面，
+        // 否则「默认选第一项」会选中一个不知道是哪年的版本。
+        let mut versions = vec![undated(), dt("2025-01-01T00:00:00Z")];
+        sort_versions_newest_first(&mut versions);
+        assert!(versions[0].published.is_some(), "有日期的排前面");
+        assert!(versions[1].published.is_none(), "缺日期的排最后");
+    }
+
+    /// 造一个只用于排序测试的版本。
+    fn dt(published: &str) -> MarketVersion {
+        let mut version = version_with_deps(vec![]);
+        version.published = Some(published.to_owned());
+        version
+    }
+
+    /// 没有发布时间的版本。
+    fn undated() -> MarketVersion {
+        let mut version = version_with_deps(vec![]);
+        version.published = None;
+        version
+    }
+
+    // ---- update_one 的失败安全：一次失败的更新绝不能把用户的模组弄丢 ----
+
+    /// 造一个可用的 [`MarketVersion`]：URL 指向一个必然连不上的端口，
+    /// 让下载在「建连」阶段就失败（不依赖外网、也不慢）。
+    fn unreachable_version(file_name: &str) -> MarketVersion {
+        let mut version = version_with_deps(vec![]);
+        version.file_name = file_name.to_owned();
+        version.download_url = "http://127.0.0.1:1/cannot-connect.jar".to_owned();
+        version.file_size = Some(16);
+        version
+    }
+
+    fn update_job(key: &str, latest: MarketVersion) -> UpdateJob {
+        UpdateJob {
+            key: key.to_owned(),
+            update: ModUpdate {
+                key: key.to_owned(),
+                platform: MarketPlatform::Modrinth,
+                project_id: "AANobbMI".to_owned(),
+                current_version: Some("0.5.0".to_owned()),
+                latest,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn update_one_restores_old_file_when_download_fails() {
+        // 最要紧的一条：下载失败时旧文件必须回到 mods/ 原位。
+        // 否则用户点一次「更新」，网络一抖模组就从列表里消失了。
+        let root = temp_dir("update-rollback");
+        let mods = root.join("mods");
+        let instance = root.join("inst");
+        let tmp = instance.join(".mc_launcher").join("tmp");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::create_dir_all(&instance).unwrap();
+
+        let old_bytes = b"old sodium jar contents";
+        std::fs::write(mods.join("sodium-0.5.0.jar"), old_bytes).unwrap();
+
+        let job = update_job("sodium-0.5.0.jar", unreachable_version("sodium-0.6.0.jar"));
+        let result = update_one(&job, &mods, &instance, &tmp).await;
+
+        assert!(result.is_err(), "连不上时下载应失败");
+        // 旧文件必须还在，且内容一字不差。
+        let restored = mods.join("sodium-0.5.0.jar");
+        assert!(restored.exists(), "旧文件必须被放回 mods/");
+        assert_eq!(
+            std::fs::read(&restored).unwrap(),
+            old_bytes,
+            "放回的必须是原来那份，不能是空文件或半个新文件"
+        );
+        // 新文件不能留在 mods/ 里。
+        assert!(
+            !mods.join("sodium-0.6.0.jar").exists(),
+            "失败的更新不应留下新文件"
+        );
+        // 备份目录里应当有留底（那是「回滚的前置」被真正执行过的证据）。
+        let backup_dir = instance
+            .join(".mc_launcher")
+            .join("mods_backup")
+            .join("AANobbMI");
+        assert!(backup_dir.is_dir(), "备份目录应已创建");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn update_one_refuses_to_overwrite_an_unrelated_existing_file() {
+        // 新版本的文件名和 mods/ 里另一个**不同**的文件撞名：直接拒绝，
+        // 而且不能动旧文件、不能建备份（还没走到那一步）。
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let root = temp_dir("update-collision");
+        let mods = root.join("mods");
+        let instance = root.join("inst");
+        let tmp = instance.join(".mc_launcher").join("tmp");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::create_dir_all(&instance).unwrap();
+
+        std::fs::write(mods.join("old-name.jar"), b"old").unwrap();
+        // 另一个已经存在的文件占住了新版本要用的名字。
+        std::fs::write(mods.join("sodium-0.6.0.jar"), b"occupier").unwrap();
+
+        let job = update_job("old-name.jar", unreachable_version("sodium-0.6.0.jar"));
+        let err = rt
+            .block_on(update_one(&job, &mods, &instance, &tmp))
+            .expect_err("文件名冲突时必须拒绝");
+        assert!(
+            format!("{err:#}").contains("同名文件已存在"),
+            "错误信息应说明是撞名，实际：{err:#}"
+        );
+
+        // 三个文件都保持原样：旧文件没被挪走，占位的也没被覆盖。
+        assert_eq!(std::fs::read(mods.join("old-name.jar")).unwrap(), b"old");
+        assert_eq!(
+            std::fs::read(mods.join("sodium-0.6.0.jar")).unwrap(),
+            b"occupier"
+        );
+        // 撞名检查发生在备份之前，所以备份目录不该存在。
+        assert!(
+            !instance.join(".mc_launcher").join("mods_backup").exists(),
+            "拒绝路径不该产生备份"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
