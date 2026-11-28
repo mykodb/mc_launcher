@@ -473,7 +473,6 @@ impl GuiApp {
                                 .corner_radius(egui::CornerRadius::same(theme::RADIUS_BUTTON))
                                 .min_size(egui::vec2(0.0, theme::CONTROL_HEIGHT)),
                             )
-                            .on_hover_text("立即重新联网检查一遍")
                             .clicked()
                         {
                             refresh = true;
