@@ -691,7 +691,6 @@ impl GuiApp {
                                             .color(palette.text_dim),
                                     );
                                 }
-                                ui.add_space(theme::SPACE_1);
                             });
                         }
                         // 查不动的项目不混进「待更新」列表，只在下面单列一行原因。
