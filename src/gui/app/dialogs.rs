@@ -547,30 +547,121 @@ impl GuiApp {
                                     .key
                                     .strip_suffix(crate::core::mods::DISABLED_SUFFIX)
                                     .unwrap_or(&update.key);
-                                let current = update
-                                    .current_version
-                                    .clone()
-                                    .unwrap_or_else(|| "未知版本".to_owned());
-                                let label =
-                                    format!("{} · {} → {}", display, current, update.latest.name);
-                                if ui
-                                    .add_enabled(
-                                        !self.mods_updates_running,
-                                        egui::Checkbox::new(
-                                            &mut checked,
-                                            egui::RichText::new(label)
-                                                .size(theme::FONT_SMALL)
-                                                .color(palette.text),
-                                        ),
-                                    )
-                                    .changed()
+                                // 标题优先用关系缓存里的项目名；拿不到才退回文件名。
+                                let relation_key = crate::core::relations::project_key(
+                                    update.platform,
+                                    &update.project_id,
+                                );
+                                let title = self
+                                    .market_installed
+                                    .get(&relation_key)
+                                    .map(|entry| entry.title.clone())
+                                    .filter(|title| !title.is_empty())
+                                    .unwrap_or_else(|| {
+                                        display
+                                            .trim_end_matches(".jar")
+                                            .trim_end_matches(".zip")
+                                            .to_owned()
+                                    });
+                                let icon = self.scan.as_ref().and_then(|scan| {
+                                    scan.icons.get(display).and_then(|icon| icon.clone())
+                                });
+                                // 旧版本号常常就是文件名本身：撞车时只留文件名，别显示两遍。
+                                let old = update.current_version.clone().unwrap_or_default();
+                                let old_part = if old.is_empty()
+                                    || old == display
+                                    || old == display.trim_end_matches(".jar")
                                 {
-                                    if checked {
-                                        self.mods_updates_checked.insert(update.key.clone());
-                                    } else {
-                                        self.mods_updates_checked.remove(&update.key);
-                                    }
-                                }
+                                    display.to_owned()
+                                } else {
+                                    format!("{display}（{old}）")
+                                };
+                                let size = update
+                                    .latest
+                                    .file_size
+                                    .map(crate::gui::pages::format_size)
+                                    .unwrap_or_default();
+                                let new_part = format!("{} {size}", update.latest.name);
+
+                                // 一行一张卡片，和依赖列表同一套外观。
+                                dependency_frame(palette).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        let enabled = !self.mods_updates_running;
+                                        if ui
+                                            .add_enabled(
+                                                enabled,
+                                                egui::Checkbox::without_text(&mut checked),
+                                            )
+                                            .changed()
+                                        {
+                                            if checked {
+                                                self.mods_updates_checked
+                                                    .insert(update.key.clone());
+                                            } else {
+                                                self.mods_updates_checked.remove(&update.key);
+                                            }
+                                        }
+
+                                        // 图标（没有就用首字母占位），和已安装页一致。
+                                        let (icon_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(20.0, 20.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        match icon.as_ref() {
+                                            Some(texture) => {
+                                                ui.painter().image(
+                                                    texture.id(),
+                                                    icon_rect,
+                                                    egui::Rect::from_min_max(
+                                                        egui::pos2(0.0, 0.0),
+                                                        egui::pos2(1.0, 1.0),
+                                                    ),
+                                                    egui::Color32::WHITE,
+                                                );
+                                            }
+                                            None => {
+                                                ui.painter().rect_filled(
+                                                    icon_rect,
+                                                    egui::CornerRadius::same(4),
+                                                    theme::blend(palette.panel, palette.text, 0.10),
+                                                );
+                                            }
+                                        }
+                                        ui.add_space(theme::SPACE_2);
+
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            ui.label(
+                                                egui::RichText::new(&title)
+                                                    .size(theme::FONT_BODY)
+                                                    .strong()
+                                                    .color(palette.text),
+                                            );
+                                            // 旧 → 新：文件名只出现一次，后面跟新版本号与体积。
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{old_part}  →  {new_part}"
+                                                ))
+                                                .size(theme::FONT_SMALL)
+                                                .color(palette.text_dim),
+                                            );
+                                        });
+
+                                        // 新版本类型（正式版/测试版）贴右，和别处一致。
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(update.latest.kind_label())
+                                                        .size(theme::FONT_SMALL)
+                                                        .color(palette.text_dim),
+                                                );
+                                            },
+                                        );
+                                    });
+                                });
+
                                 if let Some(status) = self.mods_updates_status.get(&update.key) {
                                     ui.label(
                                         egui::RichText::new(status)
@@ -578,6 +669,7 @@ impl GuiApp {
                                             .color(palette.text_dim),
                                     );
                                 }
+                                ui.add_space(theme::SPACE_1);
                             });
                         }
                         // 查不动的项目不混进「待更新」列表，只在下面单列一行原因。
