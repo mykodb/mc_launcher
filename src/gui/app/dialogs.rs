@@ -1078,7 +1078,7 @@ fn dependency_row(
     selections: &mut [usize],
     toggle_dep: &mut Option<usize>,
     pick_dep: &mut Option<(usize, usize)>,
-) -> Option<egui::Rect> {
+) -> RowBoxes {
     use crate::core::market::DependencyKind;
     // 能不能切换：已安装的固定为不装（mods 里已有），其余都能自己选。
     // 安装已经在跑了就不再让改——改了也不会生效，反而让人以为清单变了。
@@ -1089,171 +1089,187 @@ fn dependency_row(
     // 版本框里显示的完整文案（框内可能被截断），悬停提示要用。
     let mut version_label: Option<String> = None;
     // 卡片底色统一（所有行一样）；装/不装只由「圆点 + 版本框」表达。
-    let response = dependency_frame(palette)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                // 子依赖（依赖的依赖）缩进一档，一眼看出层级关系。
-                if dep.depth > 0 {
-                    ui.add_space(theme::SPACE_4 * f32::from(dep.depth));
-                }
-                // 从左到右固定顺序：[图标][状态点][名称(限长)][徽标][剩余][版本区]。
-                // 「必须/可选」在版本区前面，位置每行一致。
-                let badge_text = match dep.kind {
-                    DependencyKind::Required => "必须",
-                    DependencyKind::Optional => "可选",
-                    _ => "",
-                };
-                let badge_color = if on {
-                    match dep.kind {
-                        DependencyKind::Required => palette.danger,
-                        _ => palette.text_dim,
-                    }
-                } else {
-                    // 不安装时徽标也变灰，不再用红色强调。
-                    palette.text_disabled
-                };
-                let badge_width = if badge_text.is_empty() {
-                    0.0
-                } else {
-                    ui.painter()
-                        .layout_no_wrap(
-                            badge_text.to_owned(),
-                            egui::FontId::proportional(theme::FONT_SMALL),
-                            badge_color,
-                        )
-                        .size()
-                        .x
-                        + theme::SPACE_2
-                };
-                // 名称宽度上限 200：再长也省略，右侧控件才有固定位置。
-                let name_width = (ui.available_width()
-                    - DEP_DOT_WIDTH
-                    - badge_width
-                    - DEP_VERSION_WIDTH
-                    - theme::SPACE_2 * 2.0)
-                    .clamp(48.0, DEP_NAME_MAX_WIDTH);
-
-                // ---- 图标 ----
-                let size = 20.0;
-                let (icon_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-                match icon {
-                    Some(texture) => {
-                        ui.painter().image(
-                            texture.id(),
-                            icon_rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
-                        );
-                    }
-                    None => {
-                        ui.painter().rect_filled(
-                            icon_rect,
-                            egui::CornerRadius::same(4),
-                            theme::blend(palette.panel, palette.text, 0.10),
-                        );
-                        let initial = dep
-                            .title
-                            .chars()
-                            .next()
-                            .map(|ch| ch.to_uppercase().collect::<String>())
-                            .unwrap_or_default();
-                        ui.painter().text(
-                            icon_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            initial,
-                            egui::FontId::proportional(11.0),
-                            palette.text_dim,
-                        );
-                    }
-                }
-
-                // ---- 状态点：小记号，实心 = 会装，空心 = 不装（不用彩色） ----
-                let (dot_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                if installing {
-                    // 正在装着：用强调色区别于「会装 / 不装」两种静态状态。
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 4.0, palette.accent);
-                } else if on {
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 4.0, palette.ok);
-                } else {
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 4.0, palette.text_disabled);
-                }
-                ui.add_space(theme::SPACE_1);
-
-                // ---- 名称（限长省略） ----
-                let shown = crate::gui::pages::tasks::fit_text(
-                    ui,
-                    &dep.title,
-                    egui::FontId::proportional(theme::FONT_BODY),
-                    palette.text,
-                    name_width,
-                );
-                let name_color = if on || dep.installed {
-                    palette.text
-                } else {
-                    // 不安装：名字变淡，和灰底一致。
-                    palette.text_dim
-                };
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(shown)
-                            .size(theme::FONT_BODY)
-                            .strong()
-                            .color(name_color),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(&dep.title);
-                // 两个平台都有这个项目：提前提醒「装哪边都行，别各装一份」。
-                if let Some(cross) = &dep.cross {
-                    let label = format!(
-                        "另见 {}",
-                        if cross.platform == "modrinth" {
-                            "Modrinth"
+    //
+    // 缩进放在**卡片外面**：子依赖的卡片本身右移并变窄，看起来才是「嵌在父级
+    // 里面」；若像原先那样只在卡片内容里 `add_space`，所有卡片一样宽、只是文字
+    // 往右挪，层级感出不来。
+    let indent = theme::SPACE_4 * f32::from(dep.depth);
+    let response = ui
+        .horizontal(|ui| {
+            if indent > 0.0 {
+                ui.add_space(indent);
+            }
+            dependency_frame(palette)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        // 从左到右固定顺序：[图标][状态点][名称(限长)][徽标][剩余][版本区]。
+                        // 「必须/可选」在版本区前面，位置每行一致。
+                        let badge_text = match dep.kind {
+                            DependencyKind::Required => "必须",
+                            DependencyKind::Optional => "可选",
+                            _ => "",
+                        };
+                        let badge_color = if on {
+                            match dep.kind {
+                                DependencyKind::Required => palette.danger,
+                                _ => palette.text_dim,
+                            }
                         } else {
-                            "CurseForge"
-                        }
-                    );
-                    ui.label(
-                        egui::RichText::new(label)
-                            .size(theme::FONT_SMALL)
-                            .color(palette.text_dim),
-                    )
-                    .on_hover_text("另一个平台也发布了这个项目：任选一边安装即可，两边都装会撞车");
-                }
+                            // 不安装时徽标也变灰，不再用红色强调。
+                            palette.text_disabled
+                        };
+                        let badge_width = if badge_text.is_empty() {
+                            0.0
+                        } else {
+                            ui.painter()
+                                .layout_no_wrap(
+                                    badge_text.to_owned(),
+                                    egui::FontId::proportional(theme::FONT_SMALL),
+                                    badge_color,
+                                )
+                                .size()
+                                .x
+                                + theme::SPACE_2
+                        };
+                        // 名称宽度上限 200：再长也省略，右侧控件才有固定位置。
+                        let name_width = (ui.available_width()
+                            - DEP_DOT_WIDTH
+                            - badge_width
+                            - DEP_VERSION_WIDTH
+                            - theme::SPACE_2 * 2.0)
+                            .clamp(48.0, DEP_NAME_MAX_WIDTH);
 
-                // ---- 剩余空间推开，徽标与版本区贴右对齐 ----
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if installing {
-                        // 安装进行中：版本区换成一句状态，下拉不可用。
-                        ui.label(
-                            egui::RichText::new("正在安装")
-                                .size(theme::FONT_SMALL)
-                                .color(palette.accent),
+                        // ---- 图标 ----
+                        let size = 20.0;
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+                        match icon {
+                            Some(texture) => {
+                                ui.painter().image(
+                                    texture.id(),
+                                    icon_rect,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                            None => {
+                                ui.painter().rect_filled(
+                                    icon_rect,
+                                    egui::CornerRadius::same(4),
+                                    theme::blend(palette.panel, palette.text, 0.10),
+                                );
+                                let initial = dep
+                                    .title
+                                    .chars()
+                                    .next()
+                                    .map(|ch| ch.to_uppercase().collect::<String>())
+                                    .unwrap_or_default();
+                                ui.painter().text(
+                                    icon_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    initial,
+                                    egui::FontId::proportional(11.0),
+                                    palette.text_dim,
+                                );
+                            }
+                        }
+
+                        // ---- 状态点：小记号，实心 = 会装，空心 = 不装（不用彩色） ----
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                        if installing {
+                            // 正在装着：用强调色区别于「会装 / 不装」两种静态状态。
+                            ui.painter()
+                                .circle_filled(dot_rect.center(), 4.0, palette.accent);
+                        } else if on {
+                            ui.painter()
+                                .circle_filled(dot_rect.center(), 4.0, palette.ok);
+                        } else {
+                            ui.painter().circle_filled(
+                                dot_rect.center(),
+                                4.0,
+                                palette.text_disabled,
+                            );
+                        }
+                        ui.add_space(theme::SPACE_1);
+
+                        // ---- 名称（限长省略） ----
+                        let shown = crate::gui::pages::tasks::fit_text(
+                            ui,
+                            &dep.title,
+                            egui::FontId::proportional(theme::FONT_BODY),
+                            palette.text,
+                            name_width,
                         );
-                    } else {
-                        let (rect, label) = draw_version_area(ui, palette, dep, installing);
-                        version_rect = Some(rect);
-                        version_label = Some(label);
-                    }
-                    ui.add_space(theme::SPACE_2);
-                    if !badge_text.is_empty() {
-                        ui.label(
-                            egui::RichText::new(badge_text)
-                                .size(theme::FONT_SMALL)
-                                .strong()
-                                .color(badge_color),
-                        );
-                    }
-                });
-            });
+                        let name_color = if on || dep.installed {
+                            palette.text
+                        } else {
+                            // 不安装：名字变淡，和灰底一致。
+                            palette.text_dim
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(shown)
+                                    .size(theme::FONT_BODY)
+                                    .strong()
+                                    .color(name_color),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&dep.title);
+                        // 两个平台都有这个项目：提前提醒「装哪边都行，别各装一份」。
+                        if let Some(cross) = &dep.cross {
+                            let label = format!(
+                                "另见 {}",
+                                if cross.platform == "modrinth" {
+                                    "Modrinth"
+                                } else {
+                                    "CurseForge"
+                                }
+                            );
+                            ui.label(
+                                egui::RichText::new(label)
+                                    .size(theme::FONT_SMALL)
+                                    .color(palette.text_dim),
+                            )
+                            .on_hover_text(
+                                "另一个平台也发布了这个项目：任选一边安装即可，两边都装会撞车",
+                            );
+                        }
+
+                        // ---- 剩余空间推开，徽标与版本区贴右对齐 ----
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if installing {
+                                // 安装进行中：版本区换成一句状态，下拉不可用。
+                                ui.label(
+                                    egui::RichText::new("正在安装")
+                                        .size(theme::FONT_SMALL)
+                                        .color(palette.accent),
+                                );
+                            } else {
+                                let (rect, label) = draw_version_area(ui, palette, dep, installing);
+                                version_rect = Some(rect);
+                                version_label = Some(label);
+                            }
+                            ui.add_space(theme::SPACE_2);
+                            if !badge_text.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(badge_text)
+                                        .size(theme::FONT_SMALL)
+                                        .strong()
+                                        .color(badge_color),
+                                );
+                            }
+                        });
+                    });
+                })
+                .response
         })
-        .response;
+        .inner;
 
     // 整卡点击切换：版本区那一块不参与——**但只在它确实是个版本选择区时**。
     // 不安装时版本框不属于安装区，点它就等于「我要装」，要交回整卡切换。
@@ -1297,8 +1313,24 @@ fn dependency_row(
             pick_dep,
         );
     }
-    // 返回版本框的矩形：测试要靠它精确点到「版本区」，正常调用方忽略。
-    version_rect
+    // 把两个矩形交回去：`card` 用来断言缩进/宽度，`version` 让测试能精确点到
+    // 「版本区」。正常调用方忽略。
+    RowBoxes {
+        card: response.rect,
+        version: version_rect,
+    }
+}
+
+/// 一行依赖画完之后的几何信息（只给测试与调用方定位用）。
+///
+/// 正式路径不读这两个字段（它们只服务于无窗口测试里的断言），
+/// 所以非测试构建下放过 dead_code。
+#[cfg_attr(not(test), allow(dead_code))]
+struct RowBoxes {
+    /// 整张卡片的矩形。
+    card: egui::Rect,
+    /// 版本框的矩形；正在安装或已安装时是 `None`。
+    version: Option<egui::Rect>,
 }
 
 /// 版本框算不算「安装区」的一部分：会安装、没装过、也没在装。
@@ -1701,7 +1733,8 @@ mod tests {
                         &mut row.selections,
                         &mut toggle,
                         &mut pick,
-                    );
+                    )
+                    .version;
                     row.toggle = toggle;
                     row.pick = pick;
                 },
@@ -1787,6 +1820,7 @@ mod tests {
                         &mut toggle,
                         &mut pick,
                     )
+                    .version
                     .expect("版本框应画出来");
                     let second = dependency_row(
                         ui,
@@ -1799,6 +1833,7 @@ mod tests {
                         &mut toggle,
                         &mut pick,
                     )
+                    .version
                     .expect("版本框应画出来");
                     out.0 = first.center().y;
                     out.1 = second.center().y;
@@ -1817,6 +1852,69 @@ mod tests {
                 (gap - spacing).abs() < 0.5,
                 "卡片间隙应等于 item_spacing（{spacing}），实际 {gap}；\
                  是不是又在循环里加了 add_space？"
+            );
+        }
+
+        /// 子依赖的卡片要**变窄并右移**（真嵌套），而不是卡片一样宽、只把内容挪进去。
+        ///
+        /// 版本框贴右对齐，所以卡片变窄时它整体左移：用它左右边的差值就能量出缩进。
+        #[test]
+        fn nested_card_is_indented_not_full_width() {
+            use crate::gui::theme::SPACE_4;
+
+            let mut harness = Harness::new_ui_state(
+                |ui, out: &mut (f32, f32)| {
+                    theme::install_fonts(ui.ctx());
+                    theme::apply(ui.ctx(), &theme::DARK);
+                    let mut selections = vec![0usize; 1];
+                    let mut toggle = None;
+                    let mut pick = None;
+
+                    let mut root = dep_with(true, true);
+                    root.depth = 0;
+                    let parent = dependency_row(
+                        ui,
+                        &theme::DARK,
+                        &root,
+                        0,
+                        None,
+                        false,
+                        &mut selections,
+                        &mut toggle,
+                        &mut pick,
+                    )
+                    .card;
+
+                    let mut child = dep_with(true, true);
+                    child.project_id = "child-proj".to_owned();
+                    child.depth = 1;
+                    let nested = dependency_row(
+                        ui,
+                        &theme::DARK,
+                        &child,
+                        1,
+                        None,
+                        false,
+                        &mut selections,
+                        &mut toggle,
+                        &mut pick,
+                    )
+                    .card;
+
+                    out.0 = parent.left();
+                    out.1 = nested.left();
+                },
+                (0.0, 0.0),
+            );
+            harness.set_size(egui::vec2(600.0, 300.0));
+            harness.run();
+
+            let (parent_left, child_left) = *harness.state();
+            // 子卡片从父卡片左边缘往右挪一档（同时右边缘保持不变 → 卡片变窄）。
+            let inset = child_left - parent_left;
+            assert!(
+                (inset - SPACE_4).abs() < 1.0,
+                "子卡片应当缩进约 {SPACE_4}px（卡片变窄而不是内容平移），实际 {inset}px"
             );
         }
 
