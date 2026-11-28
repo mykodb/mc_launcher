@@ -578,19 +578,6 @@ impl GuiApp {
                                             // 图标 24px 比控件高矮，先钉住行高再放右对齐块，
                                             // 否则左侧元素会被顶到上边、看着没居中。
                                             ui.set_min_height(theme::CONTROL_HEIGHT);
-                                            // ---- 状态点：实心 = 会更新，空心 = 跳过 ----
-                                            let (dot_rect, _) = ui.allocate_exact_size(
-                                                egui::vec2(8.0, 8.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            let dot = if checked {
-                                                palette.ok
-                                            } else {
-                                                palette.text_disabled
-                                            };
-                                            ui.painter().circle_filled(dot_rect.center(), 4.0, dot);
-                                            ui.add_space(theme::SPACE_1);
-
                                             // 图标（没有就用首字母占位），和已安装页一致。
                                             let (icon_rect, _) = ui.allocate_exact_size(
                                                 egui::vec2(24.0, 24.0),
@@ -621,6 +608,20 @@ impl GuiApp {
                                                 }
                                             }
                                             ui.add_space(theme::SPACE_2);
+
+                                            // ---- 状态点：实心 = 会更新，空心 = 跳过 ----
+                                            // 顺序和依赖行一致：[图标][状态点][名称]…[版本号]。
+                                            let (dot_rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(8.0, 8.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            let dot = if checked {
+                                                palette.ok
+                                            } else {
+                                                palette.text_disabled
+                                            };
+                                            ui.painter().circle_filled(dot_rect.center(), 4.0, dot);
+                                            ui.add_space(theme::SPACE_1);
 
                                         // 单行：左边项目名，右边新版本号（贴右收口）。
                                         let version_text = &update.latest.name;
