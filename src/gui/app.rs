@@ -34,6 +34,9 @@ use super::tasks::{Task, format_duration};
 use super::theme::{self, Palette, ThemePreference};
 use super::tray::{Tray, TraySignal};
 
+/// 「检查更新」的最小间隔：这段时间内再点「更新」直接复用上次结果，不联网。
+pub const MOD_UPDATE_MIN_GAP: Duration = Duration::from_secs(300);
+
 /// 版本清单的筛选。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VersionFilter {
@@ -392,12 +395,25 @@ pub struct GuiApp {
     pub mods_duplicates_open: bool,
     /// 重复组里每组选择保留的文件名（键是 mod id），其余会被禁用或删除。
     pub mods_duplicates_keep: std::collections::HashMap<String, String>,
-    /// 「检查更新」的结果：文件名（含 `.disabled`）→ 可更新信息。
+    /// 「检查更新」的结果：文件名（含 `.disabled`）→ 可更新信息。只放待更新项，
+    /// 已是最新/已更新完的条目从这里消失。
     pub mods_updates: std::collections::HashMap<String, crate::core::market::ModUpdate>,
-    /// 「检查更新」是否在跑。
+    /// 「检查更新」是否在跑（同一时刻只允许一个检查）。
     pub mods_updates_loading: bool,
     /// 「检查更新」的请求编号，晚到的结果对不上就丢掉。
     pub mods_updates_request: u64,
+    /// 检查更新在任务抽屉里的任务号（`None` 表示这次检查没起任务行，比如界面上没有任务行）。
+    pub mods_updates_task: Option<TaskId>,
+    /// 上一次检查结束的时间与本次检查了多少条（弹窗里显示「上次检查」）。
+    pub mods_updates_checked_at: Option<(Instant, usize)>,
+    /// 上一次检查的结果来自缓存：那一次没有真的联网，弹窗里要说明。
+    pub mods_updates_cached: bool,
+    /// 检查进度：已经回包的条数 / 当前还在查的那一条。
+    pub mods_updates_done: usize,
+    pub mods_updates_total: usize,
+    pub mods_updates_current: Option<String>,
+    /// 结果属于哪个实例（实例名 + 加载器 + 游戏版本）：切了实例的旧结果要丢掉。
+    pub mods_updates_scope: Option<String>,
     /// 「可更新的模组」弹窗开着没有。
     pub mods_updates_open: bool,
     /// 弹窗里勾选要更新的模组（键是文件名）。
@@ -616,6 +632,13 @@ impl GuiApp {
             mods_updates: std::collections::HashMap::new(),
             mods_updates_loading: false,
             mods_updates_request: 0,
+            mods_updates_task: None,
+            mods_updates_checked_at: None,
+            mods_updates_cached: false,
+            mods_updates_done: 0,
+            mods_updates_total: 0,
+            mods_updates_current: None,
+            mods_updates_scope: None,
             mods_updates_open: false,
             mods_updates_checked: HashSet::new(),
             mods_updates_status: std::collections::HashMap::new(),
@@ -812,11 +835,21 @@ impl GuiApp {
             self.mods_anchor = None;
             self.mods_paint = None;
             self.confirm_mods_delete = false;
-            self.mods_updates.clear();
-            self.mods_updates_loading = false;
-            self.mods_updates_open = false;
-            self.mods_updates_checked.clear();
-            self.mods_updates_status.clear();
+            // 检查结果按实例缓存：切到别的实例就丢掉，回到同一实例还留着（带检查时间，
+            // 几分钟内再点「更新」直接复用，不重复联网）。正在跑的检查不受影响。
+            if !self.mods_updates_running
+                && self.mods_updates_scope.as_deref() != Some(&self.instance_scope_key())
+            {
+                self.mods_updates.clear();
+                self.mods_updates_loading = false;
+                self.mods_updates_open = false;
+                self.mods_updates_checked.clear();
+                self.mods_updates_status.clear();
+                self.mods_updates_checked_at = None;
+                self.mods_updates_done = 0;
+                self.mods_updates_total = 0;
+                self.mods_updates_current = None;
+            }
             self.market = MarketState::default();
             self.relations_backfill_sent.clear();
             self.relations_cross_sent = false;

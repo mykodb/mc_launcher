@@ -286,14 +286,25 @@ pub(super) fn installed_mods_page(app: &mut GuiApp, ui: &mut egui::Ui) {
             } else {
                 "更新"
             };
-            if theme::text_button(ui, palette, update_label).clicked() && !app.mods_updates_loading
-            {
-                // 先开弹窗，再慢慢查：结果边查边填进弹窗里。
-                app.mods_updates.clear();
-                app.mods_updates_checked.clear();
-                app.mods_updates_status.clear();
-                app.request_mod_updates();
-                app.mods_updates_open = app.mods_updates_loading;
+            let update_hint = if app.mods_updates_loading {
+                "正在检查更新，进度在任务栏里".to_owned()
+            } else if !app.mods_updates.is_empty() {
+                format!("{} 个模组可更新", app.mods_updates.len())
+            } else {
+                match app.mods_updates_age() {
+                    Some(age) => format!(
+                        "上次检查 {}，再点会复用结果",
+                        crate::gui::tasks::format_duration_ago(age)
+                    ),
+                    None => "检查已安装模组有没有新版本".to_owned(),
+                }
+            };
+            let update_clicked = theme::text_button(ui, palette, update_label)
+                .on_hover_text(update_hint)
+                .clicked();
+            if update_clicked && !app.mods_updates_loading {
+                // 开弹窗 + 按需起检查任务（5 分钟内复用上次结果，不重复联网）。
+                app.open_mod_updates();
             }
         });
     };

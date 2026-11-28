@@ -23,6 +23,8 @@ pub enum TaskKind {
     ImportModpack,
     Run,
     Login,
+    /// 批量检查已安装模组有没有新版本（「更新」按钮 / 弹窗里的「刷新」）。
+    CheckModUpdates,
     Other,
 }
 
@@ -38,6 +40,7 @@ impl TaskKind {
             Self::ImportModpack => "导入整合包",
             Self::Run => "启动游戏",
             Self::Login => "登录",
+            Self::CheckModUpdates => "检查更新",
             Self::Other => "任务",
         }
     }
@@ -244,6 +247,8 @@ pub enum Command {
     },
     /// 批量检查已安装模组的更新（只查 relations.json 里有来源记录的）。
     CheckModUpdates {
+        /// 这次检查在任务抽屉里的任务号。
+        task: TaskId,
         request: u64,
         items: Vec<crate::core::market::UpdateItem>,
         game_version: String,

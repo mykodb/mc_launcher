@@ -352,6 +352,7 @@ impl GuiApp {
                         continue;
                     }
                     self.mods_updates_checked.insert(update.key.clone());
+                    self.bump_mod_update_progress(&update.key);
                     self.mods_updates.insert(update.key.clone(), update);
                 }
                 Event::ModCheckFailed {
@@ -362,6 +363,7 @@ impl GuiApp {
                     if request != self.mods_updates_request {
                         continue;
                     }
+                    self.bump_mod_update_progress(&key);
                     self.mods_updates_status
                         .insert(key, format!("检查失败：{message}"));
                 }
@@ -369,17 +371,7 @@ impl GuiApp {
                     if request != self.mods_updates_request {
                         continue;
                     }
-                    self.mods_updates_loading = false;
-                    let found = self.mods_updates.len();
-                    if found == 0 {
-                        self.notify(if failed > 0 {
-                            format!("检查更新失败（{failed} 个）")
-                        } else {
-                            "已是最新版本".to_owned()
-                        });
-                    } else {
-                        self.notify(format!("{found} 个模组可更新"));
-                    }
+                    self.finish_mod_update_check(failed);
                 }
                 Event::ModUpdateItem {
                     request,
@@ -412,6 +404,24 @@ impl GuiApp {
                         continue;
                     }
                     self.mods_updates_running = false;
+                    // 已经更新掉的条目不再是「待更新」，弹窗里立刻消失。
+                    let done_keys: Vec<String> = self
+                        .mods_updates
+                        .iter()
+                        .filter(|(key, _)| {
+                            self.mods_updates_status
+                                .get(*key)
+                                .is_some_and(|status| status.starts_with("完成："))
+                        })
+                        .map(|(key, _)| key.clone())
+                        .collect();
+                    for key in done_keys {
+                        self.mods_updates.remove(&key);
+                        self.mods_updates_checked.remove(&key);
+                    }
+                    // 刚更新过就别再拿旧结果当「几分钟内已检查」的凭据。
+                    self.mods_updates_checked_at = None;
+                    self.mods_updates_cached = false;
                     // 文件已经换了，重扫一遍让列表和图标跟着更新。
                     self.rescan_mods();
                     self.notify(format!("更新完成：成功 {done} / 失败 {failed}"));

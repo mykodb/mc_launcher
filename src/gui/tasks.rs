@@ -125,6 +125,39 @@ impl Task {
         }
     }
 
+    /// 起一个计数任务（检查更新这类没有字节数的批量活）：先摆好总数，抽屉里立刻有进度条。
+    ///
+    /// 和 [`Self::apply`] 的 `StageStart` 语义一致（清空已完成的计数），
+    /// 但不动 `stage`——检查更新不属于任何下载阶段，别把副标题写成「资源文件」。
+    pub fn start_counting(&mut self, total: usize) {
+        self.total = total;
+        self.done = 0;
+        self.bytes = 0;
+        self.samples.clear();
+    }
+
+    /// 只记「正在处理哪一项」，不改变总量。
+    pub fn set_current(&mut self, label: impl Into<String>) {
+        self.current_file = Some(label.into());
+    }
+
+    /// 完成一项（封顶到 `total`，避免事件重复计数时进度条越过 100%）。
+    pub fn advance(&mut self) {
+        self.done = if self.total == 0 {
+            self.done + 1
+        } else {
+            (self.done + 1).min(self.total)
+        };
+        self.current_file = None;
+    }
+
+    /// 把已经摆好的「当前项 / 已完成数」一次性对齐（检查更新逐条回包时用）。
+    pub fn sync_counting(&mut self, done: usize, current: Option<String>) {
+        self.total = self.total.max(done);
+        self.done = done.min(self.total);
+        self.current_file = current;
+    }
+
     /// 最近 3 秒的平均速度（字节/秒）。
     pub fn speed(&self) -> f64 {
         let Some((first_at, first_bytes)) = self.samples.front() else {
@@ -314,6 +347,20 @@ pub fn format_duration(d: Duration) -> String {
     }
 }
 
+/// 「多久之前」：`刚刚` / `3 分钟前` / `2 小时前`。
+pub fn format_duration_ago(age: Duration) -> String {
+    let secs = age.as_secs();
+    if secs < 30 {
+        "刚刚".to_owned()
+    } else if secs < 3600 {
+        format!("{} 分钟前", (secs / 60).max(1))
+    } else if secs < 86_400 {
+        format!("{} 小时前", secs / 3600)
+    } else {
+        format!("{} 天前", secs / 86_400)
+    }
+}
+
 /// 路径只留最后两段，免得一行写不下。
 pub fn short_name(path: &str) -> String {
     let parts: Vec<&str> = path.rsplit('/').take(2).collect();
@@ -485,6 +532,26 @@ mod tests {
         assert_eq!(format_duration(Duration::from_secs(12)), "12 秒");
         assert_eq!(format_duration(Duration::from_secs(200)), "3 分 20 秒");
         assert_eq!(format_duration(Duration::from_secs(3720)), "1 小时 2 分");
+    }
+
+    #[test]
+    fn counting_tasks_track_progress_and_current_item() {
+        let mut task = Task::new(1, TaskKind::CheckModUpdates, "demo");
+        task.start_counting(3);
+        assert_eq!(task.total, 3);
+        assert!((task.fraction() - 0.0).abs() < 1e-6);
+        task.set_current("sodium.jar");
+        assert_eq!(task.current_file.as_deref(), Some("sodium.jar"));
+        task.advance();
+        task.advance();
+        assert_eq!(task.done, 2);
+        // 重复计数也不能越过总量。
+        task.advance();
+        task.advance();
+        assert_eq!(task.done, 3);
+        assert!((task.fraction() - 1.0).abs() < 1e-6);
+        assert_eq!(format_duration_ago(Duration::from_secs(5)), "刚刚");
+        assert_eq!(format_duration_ago(Duration::from_secs(180)), "3 分钟前");
     }
 
     #[test]
