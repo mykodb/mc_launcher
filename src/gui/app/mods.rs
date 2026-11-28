@@ -250,7 +250,17 @@ impl GuiApp {
             self.mods_updates_status
                 .insert(key.clone(), "等待更新…".to_owned());
         }
+        // 更新和安装一样走任务：进度、速度、取消都在任务抽屉里。
+        let task = self.new_task(
+            crate::gui::events::TaskKind::UpdateMods,
+            format!("更新 {} 个模组", items.len()),
+        );
+        if let Some(each) = self.tasks.iter_mut().find(|each| each.id == task) {
+            each.state = crate::gui::events::TaskState::Running;
+        }
+        self.mods_updates_task = Some(task);
         self.bridge.send(Command::ModUpdate {
+            task,
             request: self.mods_update_request,
             instance_dir,
             mods_dir,

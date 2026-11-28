@@ -496,6 +496,7 @@ pub(super) async fn handle_install_mods(
 
 pub(super) async fn handle_mod_update(
     ctx: Ctx,
+    task: TaskId,
     request: u64,
     instance_dir: PathBuf,
     mods_dir: PathBuf,
@@ -507,6 +508,17 @@ pub(super) async fn handle_mod_update(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "unknown".to_owned());
     let total = items.len();
+    ctx.emitter.state(task, TaskState::Running);
+    // 和安装一样登记取消令牌：任务面板的「取消」在文件之间生效。
+    let cancel = Cancel::new();
+    ctx.cancels.lock().await.insert(task, cancel.clone());
+    ctx.emitter.send(Event::Progress(
+        task,
+        Progress::StageStart {
+            stage: Stage::Files,
+            total,
+        },
+    ));
     let _guard = match lock::acquire(&ctx.paths, &format!("mods {instance}")).await {
         Ok(guard) => guard,
         Err(err) => {
@@ -518,20 +530,43 @@ pub(super) async fn handle_mod_update(
                     message: format!("{err:#}"),
                 });
             }
+            ctx.cancels.lock().await.remove(&task);
             ctx.emitter.send(Event::ModUpdatesFinished {
                 request,
                 done: 0,
                 failed: total,
             });
+            ctx.emitter.send(Event::Failed(task, format!("{err:#}")));
             return;
         }
     };
     let (mut done, mut failed) = (0usize, 0usize);
+    let mut cancelled = false;
     for job in items {
+        // 取消在文件之间生效：正在下的那个会下完，后面的不再开始。
+        if cancel.is_cancelled() {
+            cancelled = true;
+            break;
+        }
         let key = job.key.clone();
+        ctx.emitter.send(Event::Progress(
+            task,
+            Progress::FileStart {
+                path: job.update.latest.file_name.clone(),
+                total_bytes: job.update.latest.file_size,
+            },
+        ));
         match crate::core::market::update_one(&job, &mods_dir, &instance_dir, &tmp_dir).await {
             Ok((file_name, _sha1)) => {
                 done += 1;
+                ctx.emitter.send(Event::Progress(
+                    task,
+                    Progress::FileDone {
+                        path: file_name.clone(),
+                        ok: true,
+                        skipped: false,
+                    },
+                ));
                 ctx.emitter.send(Event::ModUpdateItem {
                     request,
                     key,
@@ -541,6 +576,14 @@ pub(super) async fn handle_mod_update(
             }
             Err(err) => {
                 failed += 1;
+                ctx.emitter.send(Event::Progress(
+                    task,
+                    Progress::FileDone {
+                        path: job.update.latest.file_name.clone(),
+                        ok: false,
+                        skipped: false,
+                    },
+                ));
                 ctx.emitter.send(Event::ModUpdateItem {
                     request,
                     key,
@@ -550,11 +593,22 @@ pub(super) async fn handle_mod_update(
             }
         }
     }
+    ctx.cancels.lock().await.remove(&task);
     ctx.emitter.send(Event::ModUpdatesFinished {
         request,
         done,
         failed,
     });
+    if cancelled {
+        ctx.emitter.send(Event::Cancelled(task));
+    } else if failed > 0 && done == 0 {
+        ctx.emitter.send(Event::Failed(
+            task,
+            format!("{failed} 个模组更新失败（详情见列表）"),
+        ));
+    } else {
+        ctx.emitter.state(task, TaskState::Succeeded);
+    }
 }
 
 pub(super) async fn handle_check_mod_updates(

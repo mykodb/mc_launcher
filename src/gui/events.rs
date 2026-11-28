@@ -25,6 +25,8 @@ pub enum TaskKind {
     Login,
     /// 批量检查已安装模组有没有新版本（「更新」按钮 / 弹窗里的「刷新」）。
     CheckModUpdates,
+    /// 执行已检查到的更新：逐个下载新版本、备份旧文件。
+    UpdateMods,
     Other,
 }
 
@@ -41,6 +43,7 @@ impl TaskKind {
             Self::Run => "启动游戏",
             Self::Login => "登录",
             Self::CheckModUpdates => "检查更新",
+            Self::UpdateMods => "更新模组",
             Self::Other => "任务",
         }
     }
@@ -54,6 +57,7 @@ impl TaskKind {
                 | Self::DownloadAssets
                 | Self::DownloadRuntime
                 | Self::InstallMods
+                | Self::UpdateMods
                 | Self::ImportModpack
         )
     }
@@ -239,6 +243,8 @@ pub enum Command {
     },
     /// 执行一批更新：逐条备份旧文件、下载新版本、更新关系记录。
     ModUpdate {
+        /// 这次更新在任务抽屉里的任务号。
+        task: TaskId,
         request: u64,
         instance_dir: PathBuf,
         mods_dir: PathBuf,

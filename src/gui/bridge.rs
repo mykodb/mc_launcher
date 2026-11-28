@@ -280,6 +280,7 @@ async fn worker(
                 tokio::spawn(handle_install_mods(ctx.clone(), instance, dir, files));
             }
             Command::ModUpdate {
+                task,
                 request,
                 instance_dir,
                 mods_dir,
@@ -288,6 +289,7 @@ async fn worker(
             } => {
                 tokio::spawn(handle_mod_update(
                     ctx.clone(),
+                    task,
                     request,
                     instance_dir,
                     mods_dir,
