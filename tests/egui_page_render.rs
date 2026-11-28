@@ -45,7 +45,7 @@ where
     );
     // 用 harness 真正在用的 context 构造界面：字体、主题都落在同一个 context 上。
     let ctx = harness.ctx.clone();
-    let (deps, _commands) = RuntimeDeps::headless();
+    let (deps, _commands, _events) = RuntimeDeps::headless();
     // `_commands` 随手丢掉：没有 worker 读它，`bridge.send` 静默失败，
     // 正好模拟「后台不存在」——本文件只验渲染，不验命令。
     let app = GuiApp::with_context(

@@ -637,15 +637,17 @@ impl GuiApp {
         let Some(install) = self.market_install.as_mut() else {
             return;
         };
-        fn mark(nodes: &mut [crate::gui::app::DepNode], project_id: &str, include: bool) {
+        fn mark(nodes: &mut [crate::core::market::DepSpec], project_id: &str, include: bool) {
             for node in nodes.iter_mut() {
-                if node.spec.project_id == project_id {
-                    node.spec.forced_wanted = Some(include);
+                if node.project_id == project_id {
+                    node.forced_wanted = Some(include);
                 }
-                mark(&mut node.members, project_id, include);
+                mark(&mut node.children, project_id, include);
             }
         }
-        mark(&mut install.deps_tree, project_id, include);
+        for node in &mut install.deps_tree {
+            mark(std::slice::from_mut(&mut node.spec), project_id, include);
+        }
     }
 
     /// 勾选某条依赖后，按它「当前选中版本」里声明的依赖展开一层。
@@ -666,40 +668,43 @@ impl GuiApp {
         if specs.is_empty() {
             return;
         }
-        // 已经是这个版本的子依赖了：不重复展开（否则每次勾选都会把树撑大）。
-        let already = install
-            .deps_tree
-            .iter()
-            .flat_map(|node| node.members.iter())
-            .any(|member| {
-                member.spec.project_id == project_id
-                    && member.spec.version_id == Some(version.id.clone())
-            });
-        if already {
-            return;
-        }
-        let nodes = self.dep_nodes_for(&specs);
-        let mut attached = false;
+        // 子依赖写进 `spec.children`——摊平（`flatten_dep_node` 读 `pending_children`，
+        // 而它来自 `spec.children`）只认这一份表示。原先写的是 `DepNode.members`，
+        // 那份没人读，所以必选依赖永远展不开。
+        //
+        // 返回 `Some(true)` 表示这次真挂上了新的子层；`Some(false)` 表示已经展开过；
+        // `None` 表示树里没有这个项目。
         fn attach(
-            nodes: &mut [crate::gui::app::DepNode],
+            nodes: &mut [crate::core::market::DepSpec],
             project_id: &str,
-            children: &[crate::gui::app::DepNode],
-        ) -> bool {
+            children: &[crate::core::market::DepSpec],
+        ) -> Option<bool> {
             for node in nodes.iter_mut() {
-                if node.spec.project_id == project_id {
-                    node.members = children.to_vec();
-                    return true;
+                if node.project_id == project_id {
+                    if !node.children.is_empty() {
+                        return Some(false);
+                    }
+                    node.children = children.to_vec();
+                    return Some(true);
                 }
-                if attach(&mut node.members, project_id, children) {
-                    return true;
+                if let Some(added) = attach(&mut node.children, project_id, children) {
+                    return Some(added);
                 }
             }
-            false
+            None
         }
+        let mut expanded = false;
         if let Some(install) = self.market_install.as_mut() {
-            attached = attach(&mut install.deps_tree, project_id, &nodes);
+            for node in &mut install.deps_tree {
+                if let Some(added) =
+                    attach(std::slice::from_mut(&mut node.spec), project_id, &specs)
+                {
+                    expanded = added;
+                    break;
+                }
+            }
         }
-        if attached {
+        if expanded {
             self.sync_deps();
         }
     }
@@ -719,15 +724,17 @@ impl GuiApp {
         };
         // 换版本后它的子依赖可能变了：清掉旧的子层，再按新版本重新展开。
         if let Some(install) = self.market_install.as_mut() {
-            fn clear(nodes: &mut [crate::gui::app::DepNode], project_id: &str) {
+            fn clear(nodes: &mut [crate::core::market::DepSpec], project_id: &str) {
                 for node in nodes.iter_mut() {
-                    if node.spec.project_id == project_id {
-                        node.members.clear();
+                    if node.project_id == project_id {
+                        node.children.clear();
                     }
-                    clear(&mut node.members, project_id);
+                    clear(&mut node.children, project_id);
                 }
             }
-            clear(&mut install.deps_tree, &project_id);
+            for node in &mut install.deps_tree {
+                clear(std::slice::from_mut(&mut node.spec), &project_id);
+            }
         }
         self.expand_dep_children(&project_id);
         self.sync_deps();
@@ -857,10 +864,9 @@ impl GuiApp {
         specs
             .iter()
             .map(|spec| DepNode {
+                // 子层不预先生成（`spec.children` 为空）：展开时按「拿到的版本」
+                // 再去市场查一次依赖，这样换版本时子依赖自然跟着变。
                 spec: spec.clone(),
-                // 子层不预先生成：展开时按「勾选拿到的版本」再去市场查一次依赖，
-                // 这样换版本时子依赖自然跟着变。
-                members: Vec::new(),
             })
             .collect()
     }
@@ -1245,4 +1251,111 @@ fn mod_file_present(mods_dir: &std::path::Path, file_name: &str) -> bool {
     }
     let disabled = format!("{file_name}{}", crate::core::mods::DISABLED_SUFFIX);
     mods_dir.join(disabled).exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::core::market::{DependencyKind, MarketDependency, MarketPlatform, MarketVersion};
+    use crate::gui::app::{GuiApp, RuntimeDeps};
+    use crate::gui::events::{Event, TaskId};
+    use crate::gui::theme::ThemePreference;
+    use crate::{Config, Paths};
+
+    fn temp_paths(tag: &str) -> Paths {
+        let root =
+            std::env::temp_dir().join(format!("mc-launcher-dep-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+        }
+    }
+
+    fn version(name: &str, deps: Vec<(&str, DependencyKind)>) -> MarketVersion {
+        MarketVersion {
+            id: format!("vid-{name}"),
+            name: name.to_owned(),
+            kind: "release".to_owned(),
+            published: None,
+            file_name: format!("{name}.jar"),
+            download_url: "https://example.invalid/x.jar".to_owned(),
+            sha1: None,
+            file_size: None,
+            dependencies: deps
+                .into_iter()
+                .map(|(project_id, kind)| MarketDependency {
+                    project_id: project_id.to_owned(),
+                    kind,
+                    version_id: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// 造一个停在「主版本已选、依赖刚摊平」状态的界面。
+    fn app_with_main_version(
+        main: MarketVersion,
+    ) -> (GuiApp, std::sync::mpsc::Sender<Event>, TaskId) {
+        let (deps, _commands, events) = RuntimeDeps::headless();
+        let mut app = GuiApp::with_context(
+            eframe::egui::Context::default(),
+            temp_paths("cascade"),
+            Config::default(),
+            ThemePreference::Dark,
+            deps,
+        );
+        let request = app.market_install_request.wrapping_add(1);
+        app.market_install_request = request;
+        app.market_install = Some(crate::gui::app::InstallState {
+            title: "Test Mod".to_owned(),
+            platform: MarketPlatform::Modrinth,
+            project_id: "mainmod".to_owned(),
+            request,
+            versions: vec![main],
+            selected: Some(0),
+            deps_request: 1,
+            ..Default::default()
+        });
+        app.on_market_version_picked(0);
+        (app, events, 0)
+    }
+
+    /// **必选依赖的依赖也要展开。**
+    ///
+    /// 之前只在「手动勾选」时展开，而必选依赖默认就是纳入状态，永远走不到那次
+    /// 勾选，于是 `Apotheosis` 这类「必选 + 自己还有必须依赖」的卡下面什么都没有。
+    #[test]
+    fn required_dependency_expands_into_its_own_dependencies() {
+        // 主模组 → 必选依赖 A；A 自己又必选依赖 B。
+        let main = version("main", vec![("dep-a", DependencyKind::Required)]);
+        let (mut app, events, _) = app_with_main_version(main);
+
+        let install = app.market_install.as_ref().expect("弹层还在");
+        assert_eq!(install.deps.len(), 1, "先摊出主版本的一条依赖");
+        let dep_a = &install.deps[0];
+        assert_eq!(dep_a.project_id, "dep-a");
+        assert!(dep_a.including, "必选依赖默认是纳入的");
+        let request = dep_a.request;
+        let dep_request = install.deps_request;
+
+        // A 的版本列表到达（A 自己声明了必选依赖 dep-b）。
+        events
+            .send(Event::MarketDepVersions {
+                request,
+                dep_request,
+                project_id: "dep-a".to_owned(),
+                versions: vec![version("a-1.0", vec![("dep-b", DependencyKind::Required)])],
+            })
+            .unwrap();
+        app.handle_events();
+
+        let deps = &app.market_install.as_ref().expect("弹层还在").deps;
+        let ids: Vec<&str> = deps.iter().map(|dep| dep.project_id.as_str()).collect();
+        assert!(
+            ids.contains(&"dep-b"),
+            "必选依赖自己的依赖也应当展开，实际只有 {ids:?}"
+        );
+    }
 }

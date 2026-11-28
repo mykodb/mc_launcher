@@ -304,11 +304,14 @@ impl DepChoice {
     }
 }
 
-/// 依赖树上的一个节点：一条依赖声明 + 它被展开后的子依赖。
+/// 依赖树上的一个节点：一条依赖声明。
+///
+/// 展开后的子依赖放在 [`DepSpec::children`] 里，不另存一份——原先这里还有个
+/// `members` 字段装子节点，但摊平（`flatten_dep_node`）只读 `spec.children`，
+/// 于是写 `members` 的那条路径永远是空操作，必选依赖因此展不开。
 #[derive(Debug, Clone)]
 pub struct DepNode {
     pub spec: crate::core::market::DepSpec,
-    pub members: Vec<DepNode>,
 }
 
 /// 上一次市场安装的上下文：失败后从任务面板点「重试」时，重新打开发安装弹层，
@@ -609,8 +612,9 @@ impl RuntimeDeps {
     pub fn headless() -> (
         Self,
         tokio::sync::mpsc::UnboundedReceiver<crate::gui::events::Command>,
+        std::sync::mpsc::Sender<crate::gui::events::Event>,
     ) {
-        let (bridge, commands) = super::bridge::Bridge::headless();
+        let (bridge, commands, events) = super::bridge::Bridge::headless();
         let (_wake_tx, wake_rx) = std::sync::mpsc::channel();
         let deps = Self {
             bridge,
@@ -620,7 +624,7 @@ impl RuntimeDeps {
             lock: None,
             socket: PathBuf::new(),
         };
-        (deps, commands)
+        (deps, commands, events)
     }
 }
 
