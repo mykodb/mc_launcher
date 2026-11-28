@@ -18,7 +18,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::core::launch::GameProcess;
 use crate::core::meta;
 use crate::core::modpack;
-use crate::core::progress::{Cancel, Reporter};
+use crate::core::progress::{Cancel, Progress, Reporter, Stage};
 use crate::core::{auth, download, instance, launch, loader, loader_cache, lock};
 use crate::{Config, Paths};
 
@@ -696,6 +696,7 @@ async fn worker(
                 });
             }
             Command::CheckModUpdates {
+                task,
                 request,
                 items,
                 game_version,
@@ -704,6 +705,27 @@ async fn worker(
                 let emitter = emitter.clone();
                 tokio::spawn(async move {
                     use futures_util::StreamExt;
+                    // 检查不算下载，但任务抽屉里同样要看到「查了 3/86、正在查谁」，
+                    // 所以先摆好总数，每回一条就记一次完成 + 下一条正在查。
+                    let total = items.len();
+                    let mut keys = std::collections::VecDeque::with_capacity(total);
+                    keys.extend(items.iter().map(|item| item.key.clone()));
+                    emitter.send(Event::Progress(
+                        task,
+                        Progress::StageStart {
+                            stage: Stage::Meta,
+                            total,
+                        },
+                    ));
+                    if let Some(first) = keys.front() {
+                        emitter.send(Event::Progress(
+                            task,
+                            Progress::FileStart {
+                                path: first.clone(),
+                                total_bytes: None,
+                            },
+                        ));
+                    }
                     let mut stream = futures_util::stream::iter(items.into_iter().map(|item| {
                         let game_version = game_version.clone();
                         async move {
@@ -717,6 +739,26 @@ async fn worker(
                     .buffer_unordered(4);
                     let mut failed = 0usize;
                     while let Some((key, outcome)) = stream.next().await {
+                        keys.pop_front();
+                        // 并发 4 条，正在查的那几条都要显示出来。
+                        let current = keys.iter().take(4).cloned().collect::<Vec<_>>().join("、");
+                        emitter.send(Event::Progress(
+                            task,
+                            Progress::FileDone {
+                                path: key.clone(),
+                                ok: outcome.is_ok(),
+                                skipped: false,
+                            },
+                        ));
+                        if !current.is_empty() {
+                            emitter.send(Event::Progress(
+                                task,
+                                Progress::FileStart {
+                                    path: current,
+                                    total_bytes: None,
+                                },
+                            ));
+                        }
                         match outcome {
                             Ok(Some(update)) => {
                                 emitter.send(Event::ModUpdateFound { request, update });

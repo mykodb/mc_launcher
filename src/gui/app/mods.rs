@@ -8,22 +8,131 @@ impl GuiApp {
         Some(instance.dir(&self.paths).join(ContentKind::Mods.dir()))
     }
 
-    /// 「检查更新」：把 relations 里记了来源的模组打包发给后台批量查。
-    /// 只查有项目 id 的记录；同一个项目只发一条（按文件名去重）。
-    pub fn request_mod_updates(&mut self) {
+    /// 当前实例的检查作用域：实例名 + 加载器 + 游戏版本。
+    /// 换了任何一个，之前的检查结果都不能再用（候选版本是按这三样筛的）。
+    pub fn instance_scope_key(&self) -> String {
+        let Some(instance) = &self.detail else {
+            return String::new();
+        };
+        format!(
+            "{}|{}|{}",
+            instance.name,
+            instance.loader.label(),
+            instance.version
+        )
+    }
+
+    /// 点「更新」按钮：弹窗立刻打开，里面显示已知的待更新项。
+    ///
+    /// 上一次检查还在 [`MOD_UPDATE_MIN_GAP`] 之内、且是同一个实例，就直接复用结果，
+    /// 不再联网——网络抖动或手滑连点不该反复打接口。想强制重查点弹窗里的「刷新」。
+    pub fn open_mod_updates(&mut self) {
+        self.mods_updates_open = true;
+        if self.mods_updates_loading {
+            // 已经有检查在跑：等它回来即可，别开第二个。
+            return;
+        }
+        if self.mods_updates_fresh() {
+            self.mods_updates_cached = true;
+            return;
+        }
+        self.start_mod_update_check();
+    }
+
+    /// 上一次检查是不是「够新」，可以直接复用。
+    pub fn mods_updates_fresh(&self) -> bool {
+        let Some((at, _)) = self.mods_updates_checked_at else {
+            return false;
+        };
+        self.mods_updates_scope.as_deref() == Some(&self.instance_scope_key())
+            && at.elapsed() < MOD_UPDATE_MIN_GAP
+    }
+
+    /// 从「刷新」到下一次真的联网检查还要等多久（已经可以查时返回 `None`）。
+    /// 只在结果确实属于当前实例时才有冷却，换了实例随时可以重查。
+    pub fn mods_updates_cooldown(&self) -> Option<std::time::Duration> {
+        let (at, checked) = self.mods_updates_checked_at?;
+        if checked == 0 || self.mods_updates_scope.as_deref() != Some(&self.instance_scope_key()) {
+            return None;
+        }
+        MOD_UPDATE_MIN_GAP.checked_sub(at.elapsed())
+    }
+
+    /// 距离上次检查过了多久（弹窗里显示「上次检查 N 分钟前」；`None` 表示这个实例还没查过）。
+    pub fn mods_updates_age(&self) -> Option<std::time::Duration> {
+        let (at, _) = self.mods_updates_checked_at?;
+        if self.mods_updates_scope.as_deref() != Some(&self.instance_scope_key()) {
+            return None;
+        }
+        Some(at.elapsed())
+    }
+
+    /// 起一次真的检查：清掉旧结果，在任务抽屉里挂一行任务，把请求发给后台。
+    pub fn start_mod_update_check(&mut self) {
         if self.mods_updates_loading {
             return;
         }
-        let Some(instance) = &self.detail else {
+        let items = self.collect_mod_update_items();
+        if items.is_empty() {
+            self.mods_updates.clear();
+            self.mods_updates_checked.clear();
+            self.mods_updates_done = 0;
+            self.mods_updates_total = 0;
+            self.mods_updates_current = None;
+            self.mods_updates_cached = false;
+            // 没有可查的来源也算「查过了」：否则每点一次都会再来一遍空检查。
+            self.mods_updates_checked_at = Some((Instant::now(), 0));
+            self.mods_updates_scope = Some(self.instance_scope_key());
+            self.notify("没有可检查来源的模组");
             return;
-        };
-        let game_version = instance.version.clone();
-        let loader = Some(instance.loader)
-            .filter(|loader| *loader != crate::core::instance::LoaderKind::None);
-        let Some(scan) = self.scan.as_ref() else {
-            return;
+        }
+        let (game_version, loader) = match &self.detail {
+            Some(instance) => (
+                instance.version.clone(),
+                Some(instance.loader)
+                    .filter(|loader| *loader != crate::core::instance::LoaderKind::None),
+            ),
+            None => return,
         };
 
+        let total = items.len();
+        let title = self
+            .detail
+            .as_ref()
+            .map(|instance| instance.name.clone())
+            .unwrap_or_default();
+        let task = self.new_task(TaskKind::CheckModUpdates, title);
+        if let Some(row) = self.tasks.iter_mut().find(|row| row.id == task) {
+            row.state = TaskState::Running;
+            row.start_counting(total);
+        }
+
+        self.mods_updates_request = self.mods_updates_request.wrapping_add(1);
+        self.mods_updates_loading = true;
+        self.mods_updates_task = Some(task);
+        self.mods_updates_cached = false;
+        self.mods_updates.clear();
+        self.mods_updates_checked.clear();
+        self.mods_updates_status.clear();
+        self.mods_updates_scope = Some(self.instance_scope_key());
+        self.mods_updates_done = 0;
+        self.mods_updates_total = total;
+        self.mods_updates_current = None;
+        self.bridge.send(Command::CheckModUpdates {
+            task,
+            request: self.mods_updates_request,
+            items,
+            game_version,
+            loader,
+        });
+    }
+
+    /// 挑出这次要查的条目：relations 里有来源记录（平台 + 项目 id）的模组文件。
+    /// 同一个项目只发一条（按文件名去重）。
+    fn collect_mod_update_items(&self) -> Vec<crate::core::market::UpdateItem> {
+        let Some(scan) = self.scan.as_ref() else {
+            return Vec::new();
+        };
         let mut by_file: std::collections::HashMap<&str, &crate::core::relations::RelationEntry> =
             std::collections::HashMap::new();
         for entry in self.market_installed.values() {
@@ -31,6 +140,7 @@ impl GuiApp {
         }
 
         let mut items = Vec::new();
+        let mut seen = HashSet::new();
         for row in &scan.entries {
             if row.is_dir {
                 continue;
@@ -48,6 +158,9 @@ impl GuiApp {
             if entry.project_id.is_empty() {
                 continue;
             }
+            if !seen.insert(row.name.clone()) {
+                continue;
+            }
             items.push(crate::core::market::UpdateItem {
                 key: row.name.clone(),
                 platform,
@@ -57,19 +170,53 @@ impl GuiApp {
                 sha1: Some(entry.sha1.clone()).filter(|sha1| !sha1.is_empty()),
             });
         }
+        items
+    }
 
-        if items.is_empty() {
-            self.notify("没有可检查来源的模组");
-            return;
+    /// 一条检查结果回来了：更新进度条与「正在查」的那一项。
+    pub(super) fn bump_mod_update_progress(&mut self, finished_key: &str) {
+        self.mods_updates_done = (self.mods_updates_done + 1).min(self.mods_updates_total.max(1));
+        self.mods_updates_current = None;
+        if let Some(id) = self.mods_updates_task
+            && let Some(row) = self.tasks.iter_mut().find(|row| row.id == id)
+        {
+            row.set_current(finished_key.to_owned());
+            row.sync_counting(self.mods_updates_done, None);
         }
-        self.mods_updates_request = self.mods_updates_request.wrapping_add(1);
-        self.mods_updates_loading = true;
-        self.bridge.send(Command::CheckModUpdates {
-            request: self.mods_updates_request,
-            items,
-            game_version,
-            loader,
-        });
+    }
+
+    /// 检查跑完了：收起任务行（成功的通知几秒后自己消失），记下检查时间。
+    pub(super) fn finish_mod_update_check(&mut self, failed: usize) {
+        self.mods_updates_loading = false;
+        self.mods_updates_current = None;
+        self.mods_updates_checked_at = Some((Instant::now(), self.mods_updates_total));
+        let mut line = format!("已检查 {} 个模组", self.mods_updates_total);
+        if failed > 0 {
+            line.push_str(&format!("，{failed} 个检查失败"));
+        }
+        if let Some(id) = self.mods_updates_task.take()
+            && let Some(row) = self.tasks.iter_mut().find(|row| row.id == id)
+        {
+            row.sync_counting(self.mods_updates_done, None);
+            row.detail = line.clone();
+            row.ended = Some(Instant::now());
+            row.state = if self.mods_updates_done == 0 && failed > 0 {
+                row.error = Some(format!("{failed} 个模组检查失败"));
+                TaskState::Failed
+            } else {
+                TaskState::Succeeded
+            };
+        }
+        let found = self.mods_updates.len();
+        if found == 0 {
+            self.notify(if failed > 0 {
+                format!("检查更新失败（{failed} 个）")
+            } else {
+                "已是最新版本".to_owned()
+            });
+        } else {
+            self.notify(format!("{found} 个模组可更新"));
+        }
     }
 
     /// 弹窗里点了「更新」：把勾选的模组打包成一批交给后台逐条执行。

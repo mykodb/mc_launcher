@@ -306,16 +306,34 @@ impl GuiApp {
         best.map(|(member, _)| member.key.clone())
     }
 
-    /// 「可更新的模组」弹窗：勾选要更新的条目，点「更新」逐条执行。
+    /// 「可更新的模组」弹窗：只列待更新项，顶部是检查时间与「刷新」。
+    ///
+    /// 检查本身是一条普通任务（任务抽屉里能看到进度），这里不重复画进度条——
+    /// 弹窗只回答「有哪些要更新、什么时候查的」。
     pub(super) fn draw_mods_updates_dialog(&mut self, ctx: &egui::Context) {
         if !self.mods_updates_open {
             return;
         }
         let palette = self.palette;
-        let entries: Vec<crate::core::market::ModUpdate> =
-            self.mods_updates.values().cloned().collect();
+        // 只显示待更新项：已经更新掉的条目在收事件时就移出了 `mods_updates`，
+        // 这里再滤一次「检查失败」的残留状态，保证列表里不会出现查不动的行。
+        let mut entries: Vec<crate::core::market::ModUpdate> = self
+            .mods_updates
+            .values()
+            .filter(|update| !self.mods_updates_status.contains_key(&update.key))
+            .cloned()
+            .collect();
+        entries.sort_by(|a, b| a.key.cmp(&b.key));
+        let cooldown = self.mods_updates_cooldown();
+        let age = self.mods_updates_age();
+        let checked = self
+            .mods_updates_checked_at
+            .as_ref()
+            .map(|(_, count)| *count)
+            .unwrap_or(0);
         let mut close = false;
         let mut start = false;
+        let mut refresh = false;
         egui::Modal::new(egui::Id::unique("mods_updates_dialog"))
             .frame(
                 egui::Frame::new()
@@ -326,16 +344,80 @@ impl GuiApp {
             )
             .show(ctx, |ui| {
                 ui.set_width(640.0);
-                ui.label(
-                    egui::RichText::new(format!("可更新的模组（{} 个）", entries.len()))
-                        .size(theme::FONT_HEADING)
-                        .strong()
-                        .color(palette.text),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("待更新的模组（{} 个）", entries.len()))
+                            .size(theme::FONT_HEADING)
+                            .strong()
+                            .color(palette.text),
+                    );
+                    // 检查信息靠右：上次什么时候查的、这次是缓存还是刚联网查的。
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if self.mods_updates_loading {
+                            "检查中…".to_owned()
+                        } else {
+                            match cooldown {
+                                // 冷却中就把「还有多久能重查」直接写在按钮上。
+                                Some(left) => format!(
+                                    "刷新（{} 后）",
+                                    crate::gui::tasks::format_duration(left)
+                                ),
+                                None => "刷新".to_owned(),
+                            }
+                        };
+                        let enabled = !self.mods_updates_loading;
+                        if ui
+                            .add_enabled(
+                                enabled,
+                                egui::Button::new(
+                                    egui::RichText::new(label)
+                                        .size(theme::FONT_SMALL)
+                                        .color(palette.text_dim),
+                                )
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(egui::CornerRadius::same(theme::RADIUS_BUTTON))
+                                .min_size(egui::vec2(0.0, theme::CONTROL_HEIGHT)),
+                            )
+                            .on_hover_text("重新联网检查一遍（5 分钟内手动刷新会被忽略）")
+                            .clicked()
+                            && cooldown.is_none()
+                        {
+                            refresh = true;
+                        }
+                        let info = if self.mods_updates_loading {
+                            format!(
+                                "上次检查 {}",
+                                age.map(crate::gui::tasks::format_duration_ago)
+                                    .unwrap_or_else(|| "—".to_owned())
+                            )
+                        } else {
+                            match age {
+                                Some(age) => format!(
+                                    "上次检查 {} · 共 {checked} 个{}",
+                                    crate::gui::tasks::format_duration_ago(age),
+                                    if self.mods_updates_cached {
+                                        " · 缓存结果"
+                                    } else {
+                                        ""
+                                    }
+                                ),
+                                None => "还没有检查过".to_owned(),
+                            }
+                        };
+                        ui.label(
+                            egui::RichText::new(info)
+                                .size(theme::FONT_SMALL)
+                                .color(palette.text_disabled),
+                        );
+                    });
+                });
                 ui.add_space(theme::SPACE_2);
                 ui.label(
                     egui::RichText::new(if self.mods_updates_loading {
-                        "正在检查更新，结果会陆续出现在下面…"
+                        "正在检查更新，进度在任务栏里；查到的新版本会出现在下面。"
+                    } else if self.mods_updates_cached {
+                        "这是几分钟内的检查结果，没有重新联网。想强制重查点右上角「刷新」。"
                     } else {
                         "勾选要更新的模组，逐个下载并替换旧文件；旧的会备份到 mods_backup/ 下留底。"
                     })
@@ -345,11 +427,16 @@ impl GuiApp {
                 ui.add_space(theme::SPACE_3);
                 if entries.is_empty() && !self.mods_updates_loading {
                     ui.label(
-                        egui::RichText::new("没有可更新的模组。")
+                        egui::RichText::new("没有待更新的模组。")
                             .size(theme::FONT_BODY)
                             .color(palette.text_dim),
                     );
                 }
+                let failed: Vec<(&String, &String)> = self
+                    .mods_updates_status
+                    .iter()
+                    .filter(|(_, status)| status.starts_with("检查失败"))
+                    .collect();
                 egui::ScrollArea::vertical()
                     .max_height(420.0)
                     .show(ui, |ui| {
@@ -393,6 +480,23 @@ impl GuiApp {
                                 }
                             });
                         }
+                        // 查不动的项目不混进「待更新」列表，只在下面单列一行原因。
+                        if !failed.is_empty() {
+                            ui.add_space(theme::SPACE_2);
+                            let line = format!("{} 个模组检查失败，稍后刷新再试", failed.len());
+                            ui.label(
+                                egui::RichText::new(line)
+                                    .size(theme::FONT_SMALL)
+                                    .color(palette.warn),
+                            )
+                            .on_hover_text(
+                                failed
+                                    .iter()
+                                    .map(|(key, status)| format!("{key}：{status}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            );
+                        }
                     });
                 ui.add_space(theme::SPACE_4);
                 let count = entries
@@ -421,9 +525,14 @@ impl GuiApp {
         if start {
             self.start_mod_updates();
         }
+        if refresh {
+            // 弹窗里手动刷新 = 强制重查，但同样受最小间隔约束（连点不重复打接口）。
+            self.start_mod_update_check();
+        }
         if close {
             self.mods_updates_open = false;
             // 关闭弹窗顺带清掉每条更新的进度/结果文案，免得下次打开残留旧状态。
+            // 检查结果本身留着：几分钟内再点「更新」直接复用。
             self.mods_updates_status.clear();
         }
     }
