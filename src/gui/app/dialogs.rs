@@ -566,16 +566,9 @@ impl GuiApp {
                                 let icon = self.scan.as_ref().and_then(|scan| {
                                     scan.icons.get(display).and_then(|icon| icon.clone())
                                 });
-                                // 旧版本号常常就是文件名本身：撞车时只留文件名，别显示两遍。
-                                let old = update.current_version.clone().unwrap_or_default();
-                                let old_part = if old.is_empty()
-                                    || old == display
-                                    || old == display.trim_end_matches(".jar")
-                                {
-                                    display.to_owned()
-                                } else {
-                                    format!("{display}（{old}）")
-                                };
+                                // 不显示旧版本：这一行出现本身就说明「有更新」，旧版本号是
+                                // 重复信息，而且它经常就是文件名里的那个数字。玩家要决策的
+                                // 是「升到哪个版本、多大、是不是正式版」。
                                 let size = update
                                     .latest
                                     .file_size
@@ -638,10 +631,10 @@ impl GuiApp {
                                                     .strong()
                                                     .color(palette.text),
                                             );
-                                            // 旧 → 新：文件名只出现一次，后面跟新版本号与体积。
+                                            // 文件名 → 新版本号 + 体积。
                                             ui.label(
                                                 egui::RichText::new(format!(
-                                                    "{old_part}  →  {new_part}"
+                                                    "{display}  →  {new_part}"
                                                 ))
                                                 .size(theme::FONT_SMALL)
                                                 .color(palette.text_dim),
