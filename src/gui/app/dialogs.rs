@@ -1067,7 +1067,7 @@ fn dependency_row(
     selections: &mut [usize],
     toggle_dep: &mut Option<usize>,
     pick_dep: &mut Option<(usize, usize)>,
-) {
+) -> Option<egui::Rect> {
     use crate::core::market::DependencyKind;
     // 能不能切换：已安装的固定为不装（mods 里已有），其余都能自己选。
     // 安装已经在跑了就不再让改——改了也不会生效，反而让人以为清单变了。
@@ -1075,6 +1075,8 @@ fn dependency_row(
     let on = dep.including && !dep.installed;
     // 版本区那一块不参与「整卡点击切换」：按下/松开只要落在它身上，就交给版本下拉自己处理。
     let mut version_rect: Option<egui::Rect> = None;
+    // 版本框里显示的完整文案（框内可能被截断），悬停提示要用。
+    let mut version_label: Option<String> = None;
     // 卡片底色统一（所有行一样）；装/不装只由「圆点 + 版本框」表达。
     let response = dependency_frame(palette)
         .show(ui, |ui| {
@@ -1224,9 +1226,9 @@ fn dependency_row(
                                 .color(palette.accent),
                         );
                     } else {
-                        version_rect = Some(version_area(
-                            ui, palette, dep, dep_index, selections, pick_dep,
-                        ));
+                        let (rect, label) = draw_version_area(ui, palette, dep);
+                        version_rect = Some(rect);
+                        version_label = Some(label);
                     }
                     ui.add_space(theme::SPACE_2);
                     if !badge_text.is_empty() {
@@ -1268,29 +1270,36 @@ fn dependency_row(
             *toggle_dep = Some(dep_index);
         }
     }
+
+    // 版本框的交互放在整卡 `interact` **之后**注册：egui 里重叠区域由后注册的
+    // 控件接管点击。放在前面会被整卡抢走，表现为「点版本框没反应、版本切不了」。
+    if let (Some(rect), Some(label)) = (version_rect, version_label.as_deref()) {
+        version_dropdown(ui, dep, dep_index, rect, label, selections, pick_dep);
+    }
+    // 返回版本框的矩形：测试要靠它精确点到「版本区」，正常调用方忽略。
+    version_rect
 }
 
-/// 依赖行右侧的固定宽度区域：纳入时是版本下拉，不安装时整块变灰。
+/// 依赖行右侧的固定宽度区域：只负责**画**，不注册交互也不开下拉。
 ///
 /// 宽度由 [`DEP_VERSION_WIDTH`] 常数决定，不交给 `ComboBox` 自己算（它会把按钮
 /// 收缩到文字宽度，几步就会让各行的框宽窄不一）。这里先用 `allocate_exact_size`
 /// 占好这一格，再手动画按钮外观和文字，内容超长用 `fit_text` 截断。
-fn version_area(
+///
+/// 交互必须留给 [`version_dropdown`] 在**整卡点击注册之后**做：egui 里重叠区域
+/// 由后注册的控件接管点击，先注册的版本框会被整卡的 `interact` 抢走，
+/// 表现为「点版本框没反应、版本切不了」。
+///
+/// 返回 `(矩形, 完整文案)`；文案给悬停提示用（框里显示的是截断版）。
+fn draw_version_area(
     ui: &mut egui::Ui,
     palette: &theme::Palette,
     dep: &DepChoice,
-    dep_index: usize,
-    selections: &mut [usize],
-    pick_dep: &mut Option<(usize, usize)>,
-) -> egui::Rect {
+) -> (egui::Rect, String) {
     let on = dep.including && !dep.installed;
-    let (rect, response) = ui.allocate_exact_size(
+    let (rect, _) = ui.allocate_exact_size(
         egui::vec2(DEP_VERSION_WIDTH, theme::CONTROL_HEIGHT),
-        if on {
-            egui::Sense::click()
-        } else {
-            egui::Sense::hover()
-        },
+        egui::Sense::hover(),
     );
     let radius = egui::CornerRadius::same(theme::RADIUS_BUTTON);
     let (fill, stroke, text_color) = if on {
@@ -1361,16 +1370,35 @@ fn version_area(
             egui::Stroke::NONE,
         ));
     }
+    (rect, label)
+}
 
+/// 版本框的交互与下拉：**必须在整卡点击注册之后调用**（见 [`draw_version_area`]）。
+///
+/// 只在「会安装、且还没开始装」时才有交互；不安装时整块是灰的，点了什么都不做，
+/// 也绝不能变成「切换装/不装」。
+fn version_dropdown(
+    ui: &mut egui::Ui,
+    dep: &DepChoice,
+    dep_index: usize,
+    rect: egui::Rect,
+    label: &str,
+    selections: &mut [usize],
+    pick_dep: &mut Option<(usize, usize)>,
+) {
+    let on = dep.including && !dep.installed;
     if !on {
-        return rect;
+        return;
     }
+    // 用项目 id 做 id：行顺序变了也不会串到别的依赖上。
+    let id = ui.scope_id().with(("dep_version", dep.project_id.as_str()));
+    let response = ui.interact(rect, id, egui::Sense::click());
     let response = response.on_hover_text(label);
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    // 用 egui 的弹出层承载版本列表：`from_toggle_button_response` 自己处理开合，
-    // 点下拉时这次的点击被它消费掉，不会冒泡成「切换安装」。
+    // 点下拉时这次的点击被 `from_toggle_button_response` 消费掉，不会再冒泡成
+    // 「切换装/不装」——整卡那边的点击本来就因为区域重叠判给了这里。
     egui::Popup::from_toggle_button_response(&response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
         .width(DEP_VERSION_WIDTH)
@@ -1389,7 +1417,6 @@ fn version_area(
                     }
                 });
         });
-    rect
 }
 
 /// 依赖行的外框：所有行统一白底 + 普通边框（装/不装不靠卡片底色区分）。
@@ -1489,6 +1516,170 @@ fn draw_install_progress(ui: &mut egui::Ui, palette: &theme::Palette, live: &Ins
 #[cfg(test)]
 mod tests {
     use super::friendly_install_error;
+
+    /// 依赖行交互的回归测试。
+    ///
+    /// 之前的 bug：版本框的点击先注册，整卡的 `interact` 后注册又覆盖了同一块区域，
+    /// egui 把按下判给整卡，于是「点版本框」永远打不开下拉、也切不了版本。
+    mod dependency_row_clicks {
+        use eframe::egui;
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+
+        use super::super::dependency_row;
+        use crate::core::market::{DependencyKind, MarketVersion};
+        use crate::gui::app::DepChoice;
+        use crate::gui::theme;
+
+        /// 一行三选一的依赖，默认「会安装」。
+        fn dep() -> DepChoice {
+            let version = |name: &str| MarketVersion {
+                id: name.to_owned(),
+                name: name.to_owned(),
+                kind: "release".to_owned(),
+                published: None,
+                file_name: format!("{name}.jar"),
+                download_url: "https://example.invalid/x.jar".to_owned(),
+                sha1: None,
+                file_size: None,
+                dependencies: Vec::new(),
+            };
+            DepChoice {
+                project_id: "AANobbMI".to_owned(),
+                request: 1,
+                title: "Sodium".to_owned(),
+                titled: true,
+                icon_url: None,
+                title_request: None,
+                cross: None,
+                cross_installed: None,
+                file_present: false,
+                kind: DependencyKind::Required,
+                including: true,
+                installed: false,
+                versions: vec![version("0.6.13"), version("0.6.12"), version("0.6.11")],
+                selected: Some(0),
+                loading: false,
+                error: None,
+                previous_want: true,
+                depth: 0,
+                pending_children: Vec::new(),
+                forced_wanted: None,
+                disabled_by_parent: false,
+            }
+        }
+
+        /// 这一帧的交互结果。
+        #[derive(Default)]
+        struct Row {
+            toggle: Option<usize>,
+            pick: Option<(usize, usize)>,
+            selections: Vec<usize>,
+            version_rect: Option<egui::Rect>,
+        }
+
+        /// 把「点某处」送进去：先移动指针再按下抬起，和真实点击一致。
+        fn click_at(harness: &mut Harness<'static, Row>, pos: egui::Pos2) {
+            harness.event(egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                harness.event(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+        }
+
+        fn harness() -> Harness<'static, Row> {
+            let dep = dep();
+            let palette = theme::DARK;
+            let mut harness = Harness::new_ui_state(
+                move |ui, row: &mut Row| {
+                    // 行里有中文徽标（「必须」）；harness 默认字体没有 CJK，不装会 panic。
+                    theme::install_fonts(ui.ctx());
+                    if row.selections.is_empty() {
+                        row.selections = vec![0; 3];
+                    }
+                    let mut toggle = row.toggle;
+                    let mut pick = row.pick;
+                    row.version_rect = dependency_row(
+                        ui,
+                        &palette,
+                        &dep,
+                        0,
+                        None,
+                        false,
+                        &mut row.selections,
+                        &mut toggle,
+                        &mut pick,
+                    );
+                    row.toggle = toggle;
+                    row.pick = pick;
+                },
+                Row::default(),
+            );
+            harness.set_size(egui::vec2(600.0, 120.0));
+            harness.run();
+            harness
+        }
+
+        #[test]
+        fn clicking_version_box_opens_the_dropdown() {
+            let mut harness = harness();
+            let rect = harness.state().version_rect.expect("版本框应当画出来了");
+            click_at(&mut harness, rect.center());
+            harness.run();
+
+            // 下拉里的三行版本应当出现在辅助功能树上。
+            assert!(
+                harness.query_by_label("0.6.12").is_some(),
+                "点版本框后应当展开版本列表"
+            );
+        }
+
+        #[test]
+        fn clicking_version_box_does_not_toggle_install() {
+            let mut harness = harness();
+            let rect = harness.state().version_rect.expect("版本框应当画出来了");
+            click_at(&mut harness, rect.center());
+            harness.run();
+            assert_eq!(
+                harness.state().toggle,
+                None,
+                "点版本区不能变成「切换装/不装」"
+            );
+        }
+
+        #[test]
+        fn picking_a_version_reports_it() {
+            let mut harness = harness();
+            let rect = harness.state().version_rect.expect("版本框应当画出来了");
+            click_at(&mut harness, rect.center());
+            harness.run();
+
+            harness.get_by_label("0.6.12").click();
+            harness.run();
+            assert_eq!(
+                harness.state().pick,
+                Some((0, 1)),
+                "点第二项应当报告 (依赖下标 0, 版本下标 1)"
+            );
+        }
+
+        #[test]
+        fn clicking_the_row_toggles_install() {
+            let mut harness = harness();
+            // 点行左侧（名称区），远离版本框。
+            click_at(&mut harness, egui::pos2(40.0, 20.0));
+            harness.run();
+            assert_eq!(
+                harness.state().toggle,
+                Some(0),
+                "点行内其它位置应当切换装/不装"
+            );
+        }
+    }
 
     /// 原始 reqwest 串（带文档链接、多层 cause）不能原样丢给用户。
     #[test]
