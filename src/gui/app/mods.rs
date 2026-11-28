@@ -33,7 +33,6 @@ impl GuiApp {
             return;
         }
         if self.mods_updates_fresh() {
-            self.mods_updates_cached = true;
             return;
         }
         self.start_mod_update_check();
@@ -50,7 +49,8 @@ impl GuiApp {
 
     /// 更新弹窗顶部那一行状态；没有要说的就返回 `None`（不占地方）。
     ///
-    /// 只在三种情况下有内容：正在检查、正在更新（带进度和当前文件）、结果是缓存。
+    /// 只有两种情况有内容：正在检查、正在更新（带进度和当前文件）。
+    /// 其余一律 `None`——不常驻说明，也不解释「这次结果是缓存」。
     pub fn mods_updates_banner(&self) -> Option<String> {
         if self.mods_updates_loading {
             return Some("正在检查更新，进度在任务栏里；查到的新版本会出现在下面。".to_owned());
@@ -79,11 +79,6 @@ impl GuiApp {
                 .unwrap_or_default();
             return Some(format!("正在更新…{progress}"));
         }
-        if self.mods_updates_cached {
-            return Some(
-                "这是几分钟内的检查结果，没有重新联网。想强制重查点右上角「刷新」。".to_owned(),
-            );
-        }
         None
     }
 
@@ -108,7 +103,6 @@ impl GuiApp {
             self.mods_updates_done = 0;
             self.mods_updates_total = 0;
             self.mods_updates_current = None;
-            self.mods_updates_cached = false;
             // 没有可查的来源也算「查过了」：否则每点一次都会再来一遍空检查。
             self.mods_updates_checked_at = Some((Instant::now(), 0));
             self.mods_updates_scope = Some(self.instance_scope_key());
@@ -139,7 +133,6 @@ impl GuiApp {
         self.mods_updates_request = self.mods_updates_request.wrapping_add(1);
         self.mods_updates_loading = true;
         self.mods_updates_task = Some(task);
-        self.mods_updates_cached = false;
         self.mods_updates.clear();
         self.mods_updates_checked.clear();
         self.mods_updates_status.clear();
@@ -585,17 +578,14 @@ mod tests {
         fn checking_beats_everything_else() {
             let mut app = app("checking");
             app.mods_updates_loading = true;
-            app.mods_updates_cached = true;
             let line = app.mods_updates_banner().expect("检查中要有提示");
             assert!(line.contains("正在检查"), "{line}");
         }
 
         #[test]
-        fn cached_result_explains_itself() {
-            let mut app = app("cached");
-            app.mods_updates_cached = true;
-            let line = app.mods_updates_banner().expect("缓存结果要说明");
-            assert!(line.contains("没有重新联网"), "{line}");
+        fn cached_result_stays_quiet() {
+            // 结果来自缓存时不再写一行解释：表头的「上次检查 N 分钟前」已经说明。
+            assert!(app("cached").mods_updates_banner().is_none());
         }
 
         #[test]

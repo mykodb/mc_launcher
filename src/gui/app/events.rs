@@ -421,7 +421,6 @@ impl GuiApp {
                     }
                     // 刚更新过就别再拿旧结果当「几分钟内已检查」的凭据。
                     self.mods_updates_checked_at = None;
-                    self.mods_updates_cached = false;
                     // 文件已经换了，重扫一遍让列表和图标跟着更新。
                     self.rescan_mods();
                     self.notify(format!("更新完成：成功 {done} / 失败 {failed}"));

@@ -411,8 +411,6 @@ pub struct GuiApp {
     pub mods_updates_task: Option<TaskId>,
     /// 上一次检查结束的时间与本次检查了多少条（弹窗里显示「上次检查」）。
     pub mods_updates_checked_at: Option<(Instant, usize)>,
-    /// 上一次检查的结果来自缓存：那一次没有真的联网，弹窗里要说明。
-    pub mods_updates_cached: bool,
     /// 检查进度：已经回包的条数 / 当前还在查的那一条。
     pub mods_updates_done: usize,
     pub mods_updates_total: usize,
@@ -717,7 +715,6 @@ impl GuiApp {
             mods_updates_request: 0,
             mods_updates_task: None,
             mods_updates_checked_at: None,
-            mods_updates_cached: false,
             mods_updates_done: 0,
             mods_updates_total: 0,
             mods_updates_current: None,

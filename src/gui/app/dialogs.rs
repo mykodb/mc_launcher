@@ -486,13 +486,8 @@ impl GuiApp {
                         } else {
                             match age {
                                 Some(age) => format!(
-                                    "上次检查 {} · 共 {checked} 个{}",
-                                    crate::gui::tasks::format_duration_ago(age),
-                                    if self.mods_updates_cached {
-                                        " · 缓存结果"
-                                    } else {
-                                        ""
-                                    }
+                                    "上次检查 {} · 共 {checked} 个",
+                                    crate::gui::tasks::format_duration_ago(age)
                                 ),
                                 None => "还没有检查过".to_owned(),
                             }
