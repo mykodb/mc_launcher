@@ -311,6 +311,14 @@ fn sort_versions_newest_first(versions: &mut [MarketVersion]) {
     versions.sort_by(|a, b| b.published.cmp(&a.published));
 }
 
+/// 镜像把「筛选后一个版本都没有」答成 404，而不是官方的 `200 + []`。
+///
+/// 遇到这种情况要当成「没有可用版本」（返回空表），否则上层会把「这个模组不支持
+/// 当前游戏版本」误报成「检查更新失败」。真正的 5xx / 网络错误仍然是错误。
+fn status_means_no_versions(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::NOT_FOUND
+}
+
 /// 拉一个项目在当前实例版本 + 加载器下可用的版本列表。
 pub async fn project_versions(
     platform: MarketPlatform,
@@ -336,6 +344,10 @@ pub async fn project_versions(
             )
             .await?;
             if !response.status().is_success() {
+                if status_means_no_versions(response.status()) {
+                    tracing::info!(project_id, "modrinth version list 404 → 视为没有可用版本");
+                    return Ok(Vec::new());
+                }
                 return Err(anyhow::anyhow!(
                     "modrinth versions failed: HTTP {}",
                     response.status()
@@ -366,6 +378,10 @@ pub async fn project_versions(
             )
             .await?;
             if !response.status().is_success() {
+                if status_means_no_versions(response.status()) {
+                    tracing::info!(project_id, "curseforge file list 404 → 视为没有可用版本");
+                    return Ok(Vec::new());
+                }
                 return Err(anyhow::anyhow!(
                     "curseforge files failed: HTTP {}",
                     response.status()
@@ -726,6 +742,21 @@ mod tests {
         assert_eq!(deps[1].kind, DependencyKind::Optional);
         assert_eq!(deps[2].kind, DependencyKind::Embedded);
         assert_eq!(deps[3].kind, DependencyKind::Incompatible);
+    }
+
+    /// 镜像把「筛选后没有版本」答成 404，不能当错误。
+    mod no_versions_404 {
+        use super::super::status_means_no_versions;
+        use reqwest::StatusCode;
+
+        #[test]
+        fn only_404_means_no_versions() {
+            assert!(status_means_no_versions(StatusCode::NOT_FOUND));
+            // 其它错误照旧是错误，不能悄悄吞掉。
+            assert!(!status_means_no_versions(StatusCode::INTERNAL_SERVER_ERROR));
+            assert!(!status_means_no_versions(StatusCode::TOO_MANY_REQUESTS));
+            assert!(!status_means_no_versions(StatusCode::UNAUTHORIZED));
+        }
     }
 
     /// 造一个只用于排序测试的版本。
