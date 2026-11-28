@@ -384,7 +384,7 @@ fn field_label(ui: &mut egui::Ui, palette: &theme::Palette, text: &str) {
 }
 
 /// 一行选择器：整行是一个按钮，右侧箭头表示展开方向。
-fn selector_row(
+pub(crate) fn selector_row(
     ui: &mut egui::Ui,
     palette: &theme::Palette,
     text: &str,
@@ -585,7 +585,7 @@ fn loader_version_selector(app: &mut GuiApp, ui: &mut egui::Ui) {
                             *palette,
                             &row.version,
                             tag,
-                            row.installed,
+                            row.installed.then_some("已安装"),
                             is_selected,
                         )
                         .clicked()
@@ -621,12 +621,13 @@ fn kind_name(kind: &str) -> &str {
 /// 一行三栏：左边 id、中间可选标签、右边"已安装"。
 ///
 /// 三栏都是固定矩形，版本号长短不影响后面两栏的位置。
-fn three_column_row(
+pub(crate) fn three_column_row(
     ui: &mut egui::Ui,
     palette: theme::Palette,
     id: &str,
     tag: Option<&str>,
-    installed: bool,
+    // 右栏备注（原版列表用「已安装」，市场版本列表用发布日期）。
+    note: Option<&str>,
     selected: bool,
 ) -> egui::Response {
     let width = ui.available_width();
@@ -677,7 +678,7 @@ fn three_column_row(
         kind_tag(&mut tag_cell, &palette, tag);
     }
 
-    if installed {
+    if let Some(note) = note {
         let mut note_cell = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(egui::Rect::from_min_size(
@@ -686,7 +687,7 @@ fn three_column_row(
                 ))
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
         );
-        theme::hint(&mut note_cell, &palette, "已安装");
+        theme::hint(&mut note_cell, &palette, note);
     }
     response
 }
@@ -703,13 +704,13 @@ fn version_row(
         palette,
         &row.id,
         Some(kind_name(row.kind)),
-        row.installed,
+        row.installed.then_some("已安装"),
         selected,
     )
 }
 
 /// 类型小标签：浅底、圆角，不带强调色。
-fn kind_tag(ui: &mut egui::Ui, palette: &theme::Palette, text: &str) {
+pub(crate) fn kind_tag(ui: &mut egui::Ui, palette: &theme::Palette, text: &str) {
     // 6% 文字色叠在面板底色上：两套主题都有可见的胶囊，但不抢戏。
     // 三字标签统一宽度，四种类型看起来一样大。
     const TAG_INNER: f32 = 46.0;
@@ -743,7 +744,7 @@ fn age_text(secs: u64) -> String {
     }
 }
 
-fn loader_chip(
+pub(crate) fn loader_chip(
     ui: &mut egui::Ui,
     palette: &theme::Palette,
     selected: bool,
