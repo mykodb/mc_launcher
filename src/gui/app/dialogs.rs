@@ -296,8 +296,14 @@ impl GuiApp {
                         // 依赖可能是长树（依赖的依赖再展开，动辄十几行）：这一块单独
                         // 滚动，别把弹层顶出屏幕，也让「安装 / 取消」始终留在可见处。
                         // 只滚列表本身，标题、版本选择与按钮都不动。
-                        let list_max =
-                            (ui.ctx().content_rect().height() * 0.32).clamp(120.0, 300.0);
+                        // 高度对齐到「整行」的整数倍：否则最下面那张卡片会被从中间
+                        // 切断，看着像界面坏了。另外把滚动条从悬浮式换成常显细条——
+                        // 长列表没有可见滚动条时，用户根本不知道下面还有内容。
+                        ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
+                        let list_max = dependency_list_height(
+                            ui.ctx().content_rect().height(),
+                            ui.spacing().item_spacing.y,
+                        );
                         egui::ScrollArea::vertical()
                             .id_salt("market_dependency_list")
                             .max_height(list_max)
@@ -1333,6 +1339,18 @@ struct RowBoxes {
     version: Option<egui::Rect>,
 }
 
+/// 依赖列表的可视高度：只取整行，避免卡片被切断。
+///
+/// 行距 = 卡片高 + `item_spacing.y`。卡片高 = 控件高 + 上下内边距
+/// （`SPACE_2 + 2` 各一边）+ 上下边框各 1px。
+fn dependency_list_height(screen_height: f32, spacing_y: f32) -> f32 {
+    let card_height = theme::CONTROL_HEIGHT + 2.0 * (theme::SPACE_2 + 2.0) + 2.0;
+    let stride = card_height + spacing_y;
+    let want = (screen_height * 0.32).clamp(120.0, 300.0);
+    let rows = ((want + spacing_y) / stride).floor().max(1.0);
+    rows * stride - spacing_y
+}
+
 /// 版本框算不算「安装区」的一部分：会安装、没装过、也没在装。
 ///
 /// 在这个状态下点版本框**不能**切换装/不装——它是版本选择区。
@@ -1599,6 +1617,37 @@ fn draw_install_progress(ui: &mut egui::Ui, palette: &theme::Palette, live: &Ins
 #[cfg(test)]
 mod tests {
     use super::friendly_install_error;
+
+    /// 列表高度必须对齐整行，别把卡片切一半。
+    mod list_height {
+        use super::super::dependency_list_height;
+        use crate::gui::theme::{CONTROL_HEIGHT, SPACE_2};
+
+        #[test]
+        fn height_is_a_whole_number_of_rows() {
+            let spacing = 8.0;
+            let stride = CONTROL_HEIGHT + 2.0 * (SPACE_2 + 2.0) + 2.0 + spacing;
+            for screen in [400.0, 700.0, 1000.0, 1400.0] {
+                let h = dependency_list_height(screen, spacing);
+                // 高度必须是「n 行 + (n-1) 个间距」：除回去不能有余数。
+                let rows = (h + spacing) / stride;
+                assert!(
+                    (rows - rows.round()).abs() < 1e-3,
+                    "屏幕 {screen} 高时算出的列表高度 {h} 不是整行（{rows} 行）"
+                );
+                assert!(h >= stride - spacing, "至少要放得下一行");
+            }
+        }
+
+        #[test]
+        fn very_short_screen_still_fits_one_row() {
+            // 窗口很矮时落到 clamp 下界，仍然要能完整显示一行，而不是半行。
+            let spacing = 8.0;
+            let h = dependency_list_height(200.0, spacing);
+            let stride = CONTROL_HEIGHT + 2.0 * (SPACE_2 + 2.0) + 2.0 + spacing;
+            assert!(h >= stride - spacing - 0.5, "至少一整行，实际 {h}");
+        }
+    }
 
     /// 版本框两个判定的纯逻辑（不涉及绘制，直接锁规则）。
     mod version_box_rules {
