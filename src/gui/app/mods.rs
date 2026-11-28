@@ -48,6 +48,45 @@ impl GuiApp {
             && at.elapsed() < MOD_UPDATE_MIN_GAP
     }
 
+    /// 更新弹窗顶部那一行状态；没有要说的就返回 `None`（不占地方）。
+    ///
+    /// 只在三种情况下有内容：正在检查、正在更新（带进度和当前文件）、结果是缓存。
+    pub fn mods_updates_banner(&self) -> Option<String> {
+        if self.mods_updates_loading {
+            return Some("正在检查更新，进度在任务栏里；查到的新版本会出现在下面。".to_owned());
+        }
+        // 更新进行中：就近给一行进度，别逼用户去任务抽屉里找。
+        if self.mods_updates_running {
+            let progress = self
+                .mods_updates_task
+                .and_then(|id| self.tasks.iter().find(|task| task.id == id))
+                .map(|task| {
+                    let current = task
+                        .current_file
+                        .as_deref()
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or("");
+                    if task.total > 0 && current.is_empty() {
+                        format!("（{}/{}）", task.done, task.total)
+                    } else if current.is_empty() {
+                        String::new()
+                    } else if task.total > 0 {
+                        format!("（{}/{}）{current}", task.done, task.total)
+                    } else {
+                        format!(" {current}")
+                    }
+                })
+                .unwrap_or_default();
+            return Some(format!("正在更新…{progress}"));
+        }
+        if self.mods_updates_cached {
+            return Some(
+                "这是几分钟内的检查结果，没有重新联网。想强制重查点右上角「刷新」。".to_owned(),
+            );
+        }
+        None
+    }
+
     /// 距离上次检查过了多久（弹窗里显示「上次检查 N 分钟前」；`None` 表示这个实例还没查过）。
     pub fn mods_updates_age(&self) -> Option<std::time::Duration> {
         let (at, _) = self.mods_updates_checked_at?;
@@ -501,5 +540,82 @@ impl GuiApp {
             dir,
             files,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    /// 更新弹窗顶部状态行：只在检查中 / 更新中 / 缓存结果时出现。
+    mod update_banner {
+        use crate::gui::app::{GuiApp, RuntimeDeps};
+        use crate::gui::theme::ThemePreference;
+        use crate::{Config, Paths};
+
+        fn temp_paths(tag: &str) -> Paths {
+            let root = std::env::temp_dir()
+                .join(format!("mc-launcher-banner-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("data")).unwrap();
+            std::fs::create_dir_all(root.join("config")).unwrap();
+            Paths {
+                config_dir: root.join("config"),
+                data_dir: root.join("data"),
+            }
+        }
+
+        fn app(tag: &str) -> GuiApp {
+            let (deps, _commands, _events) = RuntimeDeps::headless();
+            GuiApp::with_context(
+                eframe::egui::Context::default(),
+                temp_paths(tag),
+                Config::default(),
+                ThemePreference::Dark,
+                deps,
+            )
+        }
+
+        #[test]
+        fn idle_shows_nothing() {
+            // 没有临时状态时不留一行空白说明——操作说明不该常驻。
+            assert!(app("idle").mods_updates_banner().is_none());
+        }
+
+        #[test]
+        fn checking_beats_everything_else() {
+            let mut app = app("checking");
+            app.mods_updates_loading = true;
+            app.mods_updates_cached = true;
+            let line = app.mods_updates_banner().expect("检查中要有提示");
+            assert!(line.contains("正在检查"), "{line}");
+        }
+
+        #[test]
+        fn cached_result_explains_itself() {
+            let mut app = app("cached");
+            app.mods_updates_cached = true;
+            let line = app.mods_updates_banner().expect("缓存结果要说明");
+            assert!(line.contains("没有重新联网"), "{line}");
+        }
+
+        #[test]
+        fn running_shows_progress_and_current_file() {
+            use crate::gui::events::{TaskKind, TaskState};
+            let mut app = app("running");
+            app.mods_updates_running = true;
+            let task = app.new_task(TaskKind::UpdateMods, "更新模组".to_owned());
+            if let Some(row) = app.tasks.iter_mut().find(|row| row.id == task) {
+                row.state = TaskState::Running;
+                row.done = 2;
+                row.total = 5;
+                row.current_file = Some("Building Gadgets-2.26.1.2.3.jar".to_owned());
+            }
+            app.mods_updates_task = Some(task);
+
+            let line = app.mods_updates_banner().expect("更新中要有提示");
+            assert!(line.contains("正在更新"), "{line}");
+            assert!(line.contains("2/5"), "{line}");
+            assert!(line.contains("Building Gadgets"), "{line}");
+        }
     }
 }

@@ -505,18 +505,18 @@ impl GuiApp {
                     });
                 });
                 ui.add_space(theme::SPACE_2);
-                ui.label(
-                    egui::RichText::new(if self.mods_updates_loading {
-                        "正在检查更新，进度在任务栏里；查到的新版本会出现在下面。"
-                    } else if self.mods_updates_cached {
-                        "这是几分钟内的检查结果，没有重新联网。想强制重查点右上角「刷新」。"
-                    } else {
-                        "点一下要更新的模组（实心点 = 会更新），逐个下载并替换旧文件；旧的会备份到 mods_backup/ 下留底。"
-                    })
-                    .size(theme::FONT_SMALL)
-                    .color(palette.text_dim),
-                );
-                ui.add_space(theme::SPACE_3);
+                // 只有「需要解释的临时状态」才占一行：检查中、更新中、以及这份结果
+                // 是不是缓存。操作说明（点一下会更新、旧文件会备份）不写——界面本身
+                // 已经表达清楚了。
+                if let Some(line) = self.mods_updates_banner() {
+                    ui.label(
+                        egui::RichText::new(line)
+                            .size(theme::FONT_SMALL)
+                            .color(palette.text_dim),
+                    );
+                    ui.add_space(theme::SPACE_2);
+                }
+                ui.add_space(theme::SPACE_1);
                 if entries.is_empty() && !self.mods_updates_loading {
                     ui.label(
                         egui::RichText::new("没有待更新的模组。")
@@ -615,47 +615,47 @@ impl GuiApp {
                                             ui.painter().circle_filled(dot_rect.center(), 4.0, dot);
                                             ui.add_space(theme::SPACE_1);
 
-                                        // 单行：左边项目名，右边新版本号（贴右收口）。
-                                        let version_text = &update.latest.name;
-                                        let version_width = ui
-                                            .painter()
-                                            .layout_no_wrap(
-                                                version_text.clone(),
-                                                egui::FontId::proportional(theme::FONT_SMALL),
-                                                palette.text_dim,
-                                            )
-                                            .size()
-                                            .x;
-                                        let title_width = (ui.available_width()
-                                            - version_width
-                                            - theme::SPACE_4 * 2.0)
-                                            .max(60.0);
-                                        let shown_title = crate::gui::pages::tasks::fit_text(
-                                            ui,
-                                            &title,
-                                            egui::FontId::proportional(theme::FONT_BODY),
-                                            palette.text,
-                                            title_width,
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&shown_title)
-                                                    .size(theme::FONT_BODY)
-                                                    .strong()
-                                                    .color(palette.text),
-                                            )
-                                            .truncate(),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    egui::RichText::new(version_text)
-                                                        .size(theme::FONT_SMALL)
-                                                        .color(palette.text_dim),
-                                                );
-                                            },
-                                        );
+                                            // 单行：左边项目名，右边新版本号（贴右收口）。
+                                            let version_text = &update.latest.name;
+                                            let version_width = ui
+                                                .painter()
+                                                .layout_no_wrap(
+                                                    version_text.clone(),
+                                                    egui::FontId::proportional(theme::FONT_SMALL),
+                                                    palette.text_dim,
+                                                )
+                                                .size()
+                                                .x;
+                                            let title_width = (ui.available_width()
+                                                - version_width
+                                                - theme::SPACE_4 * 2.0)
+                                                .max(60.0);
+                                            let shown_title = crate::gui::pages::tasks::fit_text(
+                                                ui,
+                                                &title,
+                                                egui::FontId::proportional(theme::FONT_BODY),
+                                                palette.text,
+                                                title_width,
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&shown_title)
+                                                        .size(theme::FONT_BODY)
+                                                        .strong()
+                                                        .color(palette.text),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(version_text)
+                                                            .size(theme::FONT_SMALL)
+                                                            .color(palette.text_dim),
+                                                    );
+                                                },
+                                            );
                                         });
                                     })
                                     .response;
