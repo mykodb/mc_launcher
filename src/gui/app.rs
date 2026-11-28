@@ -350,6 +350,9 @@ pub struct InstallState {
     pub deps_request: u64,
     /// 上次点「安装」时的版本下标 / 依赖勾选，失败后「重试」用它把选项复原。
     pub last_attempt: Option<InstallAttempt>,
+    /// 主版本下拉是否连测试版/内测版一起列。默认只看正式版——绝大多数情况下
+    /// 玩家要的就是正式版，把 beta/alpha 混在里面只会让列表翻倍。
+    pub include_prerelease: bool,
 }
 
 /// 一次点「安装」时用户在弹层里做的选择（失败重试时原样恢复）。

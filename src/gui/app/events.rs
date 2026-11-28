@@ -135,6 +135,10 @@ impl GuiApp {
                             .position(|version| version.kind == "release")
                             .or(if versions.is_empty() { None } else { Some(0) });
                         install.selected = selected;
+                        // 一个正式版都没有的 mod（只有 beta/alpha）：默认就得把
+                        // 测试版列出来，否则下拉会是空的、玩家没得选。
+                        install.include_prerelease =
+                            !versions.iter().any(|version| version.is_release());
                         install.versions = versions;
                         selected
                     };

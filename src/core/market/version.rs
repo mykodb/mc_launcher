@@ -154,6 +154,11 @@ pub struct MarketVersion {
 }
 
 impl MarketVersion {
+    /// 是不是正式版（下拉默认只列这一类）。
+    pub fn is_release(&self) -> bool {
+        self.kind == "release"
+    }
+
     pub fn kind_label(&self) -> &'static str {
         match self.kind.as_str() {
             "release" => "正式版",

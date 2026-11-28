@@ -148,6 +148,8 @@ impl GuiApp {
         let mut toggle_dep: Option<usize> = None;
         // 「停止安装」要取消的任务 id。
         let mut cancel_task: Option<TaskId> = None;
+        // 是否切换「含测试版」；弹层里拿到的是克隆状态，改完统一写回。
+        let mut toggle_prerelease = false;
         let mut pick_dep: Option<(usize, usize)> = None;
         // ComboBox 内部用于 selectable_value 的占位（真正选中走 pick_dep）；每条依赖各一个，
         // 初值对齐各自的当前选中，下拉里才会高亮对的行。
@@ -218,26 +220,23 @@ impl GuiApp {
                             }
                         })
                         .unwrap_or_else(|| "请选择版本".to_owned());
+                    // 下拉里只列正式版；勾上「含测试版」才把 beta/alpha 放进来。
+                    // `index` 始终是 `state.versions` 里的真实下标，过滤只影响显示。
+                    // 没有正式版时直接列全部（开关状态可能是更早留下的）。
+                    let show_all = state.include_prerelease
+                        || !state.versions.iter().any(|version| version.is_release());
+                    let listed: Vec<(usize, &crate::core::market::MarketVersion)> = state
+                        .versions
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, version)| show_all || version.is_release())
+                        .collect();
                     egui::ComboBox::from_id_salt("market_install_version")
                         .selected_text(egui::RichText::new(label).size(theme::FONT_BODY))
                         .width(ui.available_width().min(520.0))
                         .show_ui(ui, |ui| {
-                            for (index, version) in state.versions.iter().enumerate() {
-                                let published = version
-                                    .published
-                                    .as_deref()
-                                    .unwrap_or_default()
-                                    .get(..10)
-                                    .unwrap_or_default();
-                                let text = if published.is_empty() {
-                                    format!("{}  ·  {}", version.name, version.kind_label())
-                                } else {
-                                    format!(
-                                        "{}  ·  {}  ·  {published}",
-                                        version.name,
-                                        version.kind_label()
-                                    )
-                                };
+                            for (index, version) in listed.iter().copied() {
+                                let text = version_picker_text(version);
                                 ui.selectable_value(
                                     &mut version_selected_placeholder,
                                     index,
@@ -249,6 +248,25 @@ impl GuiApp {
                                 });
                             }
                         });
+                    // 有测试版才显示这个开关；全是正式版的 mod 不必多一行。
+                    let has_prerelease = state.versions.iter().any(|version| !version.is_release());
+                    if has_prerelease {
+                        let count = state
+                            .versions
+                            .iter()
+                            .filter(|version| !version.is_release())
+                            .count();
+                        let on = show_all;
+                        let text = if on {
+                            format!("含测试版（{count} 个）")
+                        } else {
+                            format!("只看正式版 · 另有 {count} 个测试版")
+                        };
+                        let response = theme::text_button(ui, palette, &text);
+                        if response.clicked() {
+                            toggle_prerelease = !toggle_prerelease;
+                        }
+                    }
                     if let Some(version) =
                         state.selected.and_then(|index| state.versions.get(index))
                     {
@@ -391,6 +409,9 @@ impl GuiApp {
         }
         if let Some((dep_index, version_index)) = pick_dep {
             self.pick_dep_version(dep_index, version_index);
+        }
+        if toggle_prerelease && let Some(install) = self.market_install.as_mut() {
+            install.include_prerelease = !install.include_prerelease;
         }
         if let Some(task) = cancel_task {
             self.bridge.send(Command::Cancel { task });
@@ -1411,6 +1432,30 @@ fn needs_full_name_hint(shown: &str, full: &str) -> bool {
     shown != full
 }
 
+/// 主版本下拉里一行的文字。
+///
+/// 默认只列正式版，所以正式版不再啰嗦标「正式版」；只有混进测试版/内测版时
+/// 才把类型写上，避免列表里出现两串看不出差别的版本号。日期取 `YYYY-MM-DD`，
+/// 没有发布时间的就省掉这一段。
+fn version_picker_text(version: &crate::core::market::MarketVersion) -> String {
+    let mut text = version.name.clone();
+    if !version.is_release() {
+        text.push_str("  ·  ");
+        text.push_str(version.kind_label());
+    }
+    let published = version
+        .published
+        .as_deref()
+        .unwrap_or_default()
+        .get(..10)
+        .unwrap_or_default();
+    if !published.is_empty() {
+        text.push_str("  ·  ");
+        text.push_str(published);
+    }
+    text
+}
+
 /// 依赖列表的可视高度：只取整行，避免卡片被切断。
 ///
 /// 行距 = 卡片高 + `item_spacing.y`。卡片高 = 控件高 + 上下内边距
@@ -1700,6 +1745,54 @@ fn draw_install_progress(ui: &mut egui::Ui, palette: &theme::Palette, live: &Ins
 #[cfg(test)]
 mod tests {
     use super::friendly_install_error;
+
+    /// 主版本下拉的文案。
+    mod picker_text {
+        use super::super::version_picker_text;
+        use crate::core::market::MarketVersion;
+
+        fn version(name: &str, kind: &str, published: Option<&str>) -> MarketVersion {
+            MarketVersion {
+                id: name.to_owned(),
+                name: name.to_owned(),
+                kind: kind.to_owned(),
+                published: published.map(str::to_owned),
+                file_name: format!("{name}.jar"),
+                download_url: "https://example.invalid/x.jar".to_owned(),
+                sha1: None,
+                file_size: None,
+                dependencies: Vec::new(),
+            }
+        }
+
+        #[test]
+        fn release_omits_the_redundant_kind() {
+            // 默认只列正式版，再标一遍「正式版」是噪音。
+            let text = version_picker_text(&version(
+                "1.21.1-8.9.0",
+                "release",
+                Some("2026-09-27T10:00:00Z"),
+            ));
+            assert_eq!(text, "1.21.1-8.9.0  ·  2026-09-27");
+        }
+
+        #[test]
+        fn prerelease_keeps_the_kind_label() {
+            // 混进测试版时必须标出来，否则和正式版同名的版本分不清。
+            let text = version_picker_text(&version(
+                "1.21.1-8.9.0",
+                "beta",
+                Some("2026-09-27T10:00:00Z"),
+            ));
+            assert_eq!(text, "1.21.1-8.9.0  ·  测试版  ·  2026-09-27");
+        }
+
+        #[test]
+        fn missing_date_is_omitted() {
+            let text = version_picker_text(&version("1.0.0", "release", None));
+            assert_eq!(text, "1.0.0");
+        }
+    }
 
     /// 列表高度必须对齐整行，别把卡片切一半。
     mod list_height {
