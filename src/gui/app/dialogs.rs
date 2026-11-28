@@ -240,9 +240,8 @@ impl GuiApp {
                         // 滚动，别把弹层顶出屏幕，也让「安装 / 取消」始终留在可见处。
                         // 只滚列表本身，标题、版本选择与按钮都不动。
                         // 高度对齐到「整行」的整数倍：否则最下面那张卡片会被从中间
-                        // 切断，看着像界面坏了。另外把滚动条从悬浮式换成常显细条——
-                        // 长列表没有可见滚动条时，用户根本不知道下面还有内容。
-                        ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
+                        // 切断，看着像界面坏了。
+                        make_scroll_bars_visible(ui, palette);
                         let list_max = dependency_list_height(
                             ui.ctx().content_rect().height(),
                             ui.spacing().item_spacing.y,
@@ -1334,6 +1333,21 @@ fn needs_full_name_hint(shown: &str, full: &str) -> bool {
     shown != full
 }
 
+/// 让某块区域里的滚动条**看得见**。
+///
+/// 全局滚动条是悬浮式（悬停才浮出），长列表用不了；换成常显之后还有个坑：
+/// `ScrollStyle::solid()` 的手柄色取 `visuals.widgets.inactive.bg_fill`，而主题里
+/// 那个值是 `palette.elevated`——和卡片底色几乎一样，画了等于没画。
+/// 这里改成 `foreground_color` 取色，并把 fg_stroke 调成「边框与次要文字之间」的灰。
+fn make_scroll_bars_visible(ui: &mut egui::Ui, palette: &theme::Palette) {
+    let mut scroll = egui::style::ScrollStyle::solid();
+    scroll.foreground_color = true;
+    let style = ui.style_mut();
+    style.spacing.scroll = scroll;
+    style.visuals.widgets.inactive.fg_stroke.color =
+        theme::blend(palette.border, palette.text_dim, 0.55);
+}
+
 /// 主版本选择面板：三栏列表（版本名 / 类型标签 / 发布日期）。
 ///
 /// 收起时是一行选择框，展开是这张表；版式和「安装原版」那套一致。
@@ -1357,6 +1371,7 @@ fn draw_version_panel(
                 theme::hint(ui, palette, "没有可用版本");
                 return;
             }
+            make_scroll_bars_visible(ui, palette);
             egui::ScrollArea::vertical()
                 .id_salt("market_version_panel")
                 .max_height(220.0)
