@@ -158,8 +158,6 @@ impl GuiApp {
             .collect();
         // 主版本选择面板的本地副本：帧末统一写回（`state` 是克隆出来的）。
         let mut picker_open = state.picker_open;
-        let mut picker_search = state.picker_search.clone();
-        let mut picker_filter = state.picker_filter;
         // 这层弹层正在安装时（`state.installing`），依赖行整行只读。
         // 弹层在本次实现里点「安装」就关了，所以这里通常是 false；保留是为了
         // 万一将来改回「弹层钉住显示进度」时，依赖行也不会被再点一次。
@@ -213,14 +211,11 @@ impl GuiApp {
                         picker_open = !picker_open;
                     }
                     if picker_open {
-                        // 搜索词与筛选是本地副本，帧末统一写回（`state` 是克隆）。
                         draw_version_panel(
                             ui,
                             palette,
                             &state.versions,
                             state.selected,
-                            &mut picker_search,
-                            &mut picker_filter,
                             &mut picked,
                         );
                     }
@@ -369,8 +364,6 @@ impl GuiApp {
         }
         if let Some(install) = self.market_install.as_mut() {
             install.picker_open = picker_open;
-            install.picker_search = picker_search;
-            install.picker_filter = picker_filter;
         }
         if let Some(task) = cancel_task {
             self.bridge.send(Command::Cancel { task });
@@ -1391,22 +1384,17 @@ fn needs_full_name_hint(shown: &str, full: &str) -> bool {
     shown != full
 }
 
-/// 主版本选择面板：搜索框 + 类型胶囊 + 三栏列表。
+/// 主版本选择面板：三栏列表（版本名 / 类型标签 / 发布日期）。
 ///
-/// 版式照抄「安装原版」那套（`pages::home` 里的同名结构），三项都能复用：
-/// `selector_row` / `loader_chip` / `three_column_row`。
-///
-/// 返回更新后的搜索词；`picked` 里填选中版本的下标（对应传进来的 `versions`）。
+/// 收起时是一行选择框，展开是这张表；版式和「安装原版」那套一致。
+/// 不做搜索与类型筛选——版本数量通常不大，多两行控件反而占地方。
 fn draw_version_panel(
     ui: &mut egui::Ui,
     palette: &theme::Palette,
     versions: &[crate::core::market::MarketVersion],
     selected: Option<usize>,
-    search: &mut String,
-    filter: &mut crate::gui::app::MarketVersionFilter,
     picked: &mut Option<usize>,
 ) {
-    use crate::gui::app::MarketVersionFilter;
     use crate::gui::pages::home;
 
     egui::Frame::new()
@@ -1415,33 +1403,8 @@ fn draw_version_panel(
         .corner_radius(egui::CornerRadius::same(theme::RADIUS_BUTTON))
         .inner_margin(theme::SPACE_2 as i8)
         .show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::singleline(search)
-                    .hint_text("搜索版本")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.add_space(theme::SPACE_1);
-            ui.horizontal_wrapped(|ui| {
-                for option in MarketVersionFilter::ALL {
-                    if home::loader_chip(ui, palette, *filter == option, option.label()).clicked() {
-                        *filter = option;
-                    }
-                }
-            });
-            ui.add_space(theme::SPACE_1);
-
-            let needle = search.trim().to_lowercase();
-            let rows: Vec<usize> = versions
-                .iter()
-                .enumerate()
-                .filter(|(_, version)| filter.accepts(version))
-                .filter(|(_, version)| {
-                    needle.is_empty() || version.name.to_lowercase().contains(&needle)
-                })
-                .map(|(index, _)| index)
-                .collect();
-            if rows.is_empty() {
-                theme::hint(ui, palette, "没有匹配的版本");
+            if versions.is_empty() {
+                theme::hint(ui, palette, "没有可用版本");
                 return;
             }
             egui::ScrollArea::vertical()
@@ -1449,8 +1412,7 @@ fn draw_version_panel(
                 .max_height(220.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    for index in rows {
-                        let version = &versions[index];
+                    for (index, version) in versions.iter().enumerate() {
                         let date = version
                             .published
                             .as_deref()
@@ -1763,49 +1725,6 @@ fn draw_install_progress(ui: &mut egui::Ui, palette: &theme::Palette, live: &Ins
 #[cfg(test)]
 mod tests {
     use super::friendly_install_error;
-
-    /// 版本面板的类型筛选。
-    mod picker_filter {
-        use crate::core::market::MarketVersion;
-        use crate::gui::app::MarketVersionFilter;
-
-        fn v(kind: &str) -> MarketVersion {
-            MarketVersion {
-                id: "x".to_owned(),
-                name: "x".to_owned(),
-                kind: kind.to_owned(),
-                published: None,
-                file_name: "x.jar".to_owned(),
-                download_url: "https://example.invalid/x.jar".to_owned(),
-                sha1: None,
-                file_size: None,
-                dependencies: Vec::new(),
-            }
-        }
-
-        #[test]
-        fn each_filter_accepts_only_its_own_kind() {
-            let release = v("release");
-            let beta = v("beta");
-            let alpha = v("alpha");
-
-            assert!(MarketVersionFilter::All.accepts(&release));
-            assert!(MarketVersionFilter::All.accepts(&beta));
-            assert!(MarketVersionFilter::All.accepts(&alpha));
-
-            assert!(MarketVersionFilter::Release.accepts(&release));
-            assert!(!MarketVersionFilter::Release.accepts(&beta));
-
-            assert!(MarketVersionFilter::Beta.accepts(&beta));
-            assert!(!MarketVersionFilter::Beta.accepts(&release));
-
-            // 「内测版」兜住除正式版、测试版以外的一切（alpha、未知类型）。
-            assert!(MarketVersionFilter::Alpha.accepts(&alpha));
-            assert!(MarketVersionFilter::Alpha.accepts(&v("weird")));
-            assert!(!MarketVersionFilter::Alpha.accepts(&beta));
-            assert!(!MarketVersionFilter::Alpha.accepts(&release));
-        }
-    }
 
     /// 列表高度必须对齐整行，别把卡片切一半。
     mod list_height {

@@ -390,17 +390,37 @@ pub(crate) fn selector_row(
     text: &str,
     open: bool,
 ) -> egui::Response {
-    let response = ui.add_sized(
-        [ui.available_width(), theme::CONTROL_HEIGHT_EMPHASIS],
-        egui::Button::new(
-            egui::RichText::new(text)
-                .size(theme::FONT_BODY)
-                .color(palette.text),
-        )
-        .fill(palette.bg)
-        .stroke(egui::Stroke::new(1.0, palette.border))
-        .corner_radius(egui::CornerRadius::same(theme::RADIUS_BUTTON)),
+    // 自绘而不是用 `Button`：按钮会把文字居中，而这里要和下面的列表左对齐。
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), theme::CONTROL_HEIGHT_EMPHASIS),
+        egui::Sense::click(),
     );
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(theme::RADIUS_BUTTON),
+        palette.bg,
+        egui::Stroke::new(1.0, palette.border),
+        egui::StrokeKind::Inside,
+    );
+    // 文字限在箭头左侧，太长就截断。
+    let text_max = rect.width() - theme::SPACE_4 * 2.0 - theme::SPACE_3;
+    let shown = crate::gui::pages::tasks::fit_text(
+        ui,
+        text,
+        egui::FontId::proportional(theme::FONT_BODY),
+        palette.text,
+        text_max,
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + theme::SPACE_3, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        &shown,
+        egui::FontId::proportional(theme::FONT_BODY),
+        palette.text,
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     // 字体子集里没有 ▾，直接画个小三角，保证任何字体下都在。
     let rect = response.rect;
     let center = egui::pos2(rect.right() - theme::SPACE_4, rect.center().y);

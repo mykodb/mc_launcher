@@ -352,43 +352,6 @@ pub struct InstallState {
     pub last_attempt: Option<InstallAttempt>,
     /// 主版本选择面板是否展开（和「安装原版」那套折叠面板同款）。
     pub picker_open: bool,
-    /// 面板里的搜索词。
-    pub picker_search: String,
-    /// 面板里的类型筛选。
-    pub picker_filter: MarketVersionFilter,
-}
-
-/// 主版本面板的类型筛选。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MarketVersionFilter {
-    #[default]
-    All,
-    Release,
-    Beta,
-    Alpha,
-}
-
-impl MarketVersionFilter {
-    pub const ALL: [Self; 4] = [Self::All, Self::Release, Self::Beta, Self::Alpha];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "全部",
-            Self::Release => "正式版",
-            Self::Beta => "测试版",
-            Self::Alpha => "内测版",
-        }
-    }
-
-    /// 这一版能不能通过筛选。
-    pub fn accepts(self, version: &crate::core::market::MarketVersion) -> bool {
-        match self {
-            Self::All => true,
-            Self::Release => version.is_release(),
-            Self::Beta => version.kind == "beta",
-            Self::Alpha => !version.is_release() && version.kind != "beta",
-        }
-    }
 }
 
 /// 一次点「安装」时用户在弹层里做的选择（失败重试时原样恢复）。
