@@ -75,8 +75,6 @@ pub enum ModTag {
     Nested,
     ClientOnly,
     ServerOnly,
-    /// 启发式推断出来的侧别（不是元数据里声明的），见 [`SideInferer`]。
-    InferredSide(Side),
     Unknown,
 }
 
@@ -89,13 +87,6 @@ impl ModTag {
             ModTag::Nested => "Nested".to_owned(),
             ModTag::ClientOnly => Side::ClientOnly.label().to_owned(),
             ModTag::ServerOnly => Side::ServerOnly.label().to_owned(),
-            ModTag::InferredSide(side) => format!(
-                "{} (inferred)",
-                match side {
-                    Side::ClientOnly => "Client only",
-                    Side::ServerOnly => "Server only",
-                }
-            ),
             ModTag::Unknown => "Unknown".to_owned(),
         }
     }
@@ -193,28 +184,6 @@ impl ModEntry {
             .first()
             .map(|meta| meta.version.as_str())
             .unwrap_or("-")
-    }
-}
-
-/// 侧别推断的扩展点。
-///
-/// 默认实现什么都不推断，只认元数据里声明的事实。以后做内置服务器、
-/// 想按字节码/入口点猜「只装客户端还是只装服务端」时，实现这个 trait
-/// 传给 [`scan_with`] 就行，扫描器的数据模型和 CLI 都不用改。
-pub trait SideInferer {
-    /// 返回推断出的侧别；`None` 表示不判断（保持未知）。
-    ///
-    /// `jar` 是 mod 文件路径，`metadata` 是这个 jar 已解析出的全部元数据
-    /// （可能有多套）。需要看字节码的实现可以自己再打开文件。
-    fn infer(&self, jar: &Path, metadata: &[ModMetadata]) -> Option<Side>;
-}
-
-/// 默认的侧别推断实现：不推断。
-pub struct NoInference;
-
-impl SideInferer for NoInference {
-    fn infer(&self, _jar: &Path, _metadata: &[ModMetadata]) -> Option<Side> {
-        None
     }
 }
 
@@ -462,7 +431,7 @@ fn read_index_bytes<R: Read + Seek>(
 
 /// 扫描实例的 `mods/` 目录（不做任何侧别推断）。
 pub fn scan(paths: &Paths, instance_name: &str, dir: &Path, target: Target) -> Result<ModsReport> {
-    scan_with(paths, instance_name, dir, target, &NoInference)
+    scan_with(paths, instance_name, dir, target)
 }
 
 /// 扫描实例的 `mods/` 目录，允许传入自定义的侧别推断器。
@@ -471,7 +440,6 @@ pub fn scan_with(
     instance_name: &str,
     dir: &Path,
     target: Target,
-    inferer: &dyn SideInferer,
 ) -> Result<ModsReport> {
     let _ = paths;
     let mods_dir = dir.join("mods");
@@ -575,21 +543,12 @@ pub fn scan_with(
 
         // 声明的侧别做成标签。
         let sides: BTreeSet<Side> = entry.metadata.iter().filter_map(|meta| meta.side).collect();
-        let has_declared_side = !sides.is_empty();
         for side in sides {
             entry.tags.push(match side {
                 Side::ClientOnly => ModTag::ClientOnly,
                 Side::ServerOnly => ModTag::ServerOnly,
             });
         }
-        // 预留给以后的内置服务器：没声明侧别时才让推断器补充，且标签要标明来源。
-        if !has_declared_side
-            && !entry.metadata.is_empty()
-            && let Some(side) = inferer.infer(&entry.file.path, &entry.metadata)
-        {
-            entry.tags.push(ModTag::InferredSide(side));
-        }
-
         // 把「已提供」的 id 记下来：一个 jar 声明了多少个 mod 就算多少个（AnvilLib 那种多模块库），
         // 再算上内嵌 mod。
         for metadata in &entry.metadata {

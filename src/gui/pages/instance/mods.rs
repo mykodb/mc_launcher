@@ -7,12 +7,10 @@ pub(super) fn mods_page(app: &mut GuiApp, ui: &mut egui::Ui, instance: &Instance
     let palette = app.palette;
     ui.horizontal(|ui| {
         if tab_button(ui, palette, "已安装", app.mods_tab == ModsTab::Installed).clicked() {
-            eprintln!("DBG click 已安装");
             app.mods_tab = ModsTab::Installed;
         }
         ui.add_space(theme::SPACE_2);
         if tab_button(ui, palette, "下载", app.mods_tab == ModsTab::Download).clicked() {
-            eprintln!("DBG click 下载");
             app.mods_tab = ModsTab::Download;
         }
     });

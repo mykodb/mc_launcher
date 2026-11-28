@@ -23,7 +23,6 @@ const CURSEFORGE_BASE: &str = "https://mod.mcimirror.top/curseforge";
 /// Modrinth v2 的根地址（同一个镜像）。
 const MODRINTH_BASE: &str = "https://mod.mcimirror.top/modrinth";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
-const USER_AGENT: &str = concat!("mc_launcher/", env!("CARGO_PKG_VERSION"));
 /// 缓存有效期：项目改名/发新版都不影响「这个文件属于哪个项目」，可以放长一点。
 const CACHE_TTL_SECS: u64 = 14 * 24 * 60 * 60;
 /// 查不到的项目记 7 天，避免每次重查。
@@ -89,14 +88,14 @@ static SHARED_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock
 ///
 /// 返回的是共享客户端的克隆（`reqwest::Client` 克隆很便宜，内部 Arc 同一份
 /// 连接池），可以放心在多个任务里各持一份。
+///
+/// 访问的是境内镜像 `mod.mcimirror.top`，所以走 [`Proxy::Bypass`] 绕过系统代理
+/// ——这里原先漏了 `.no_proxy()`，和市场那边对同一个镜像的策略不一致。
 pub fn client() -> Result<reqwest::Client> {
     if let Some(client) = SHARED_CLIENT.get() {
         return Ok(client.clone());
     }
-    let built = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(REQUEST_TIMEOUT)
-        .build()?;
+    let built = crate::core::http::client(crate::core::http::Proxy::Bypass, REQUEST_TIMEOUT)?;
     // 并发初始化时后到的 set 会失败，用先到的那个即可（配置完全一样）。
     let _ = SHARED_CLIENT.set(built);
     SHARED_CLIENT

@@ -35,7 +35,6 @@ const MC_LOGIN_URL: &str = "https://api.minecraftservices.com/authentication/log
 const MC_PROFILE_URL: &str = "https://api.minecraftservices.com/minecraft/profile";
 const MC_ENTITLEMENTS_URL: &str = "https://api.minecraftservices.com/entitlements/mcstore";
 
-const USER_AGENT: &str = concat!("mc_launcher/", env!("CARGO_PKG_VERSION"));
 /// Minecraft 的 access token 大约 24 小时过期，提前 5 分钟当过期处理。
 const TOKEN_MARGIN_SECS: u64 = 5 * 60;
 
@@ -174,11 +173,10 @@ fn now() -> u64 {
 }
 
 fn http() -> Result<Client> {
-    Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(std::time::Duration::from_secs(60))
-        .build()
-        .context("failed to build HTTP client")
+    crate::core::http::client(
+        crate::core::http::Proxy::System,
+        std::time::Duration::from_secs(60),
+    )
 }
 
 /// 设备码登录时打印给用户的那几条信息。

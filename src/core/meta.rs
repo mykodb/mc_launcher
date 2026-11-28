@@ -30,8 +30,6 @@ pub const MANIFEST_FILE: &str = "version_manifest_v2.json";
 /// 缓存有效期：1 小时。
 pub const CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 
-const USER_AGENT: &str = concat!("mc_launcher/", env!("CARGO_PKG_VERSION"));
-
 /// 版本清单。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionManifest {
@@ -216,11 +214,7 @@ async fn write_cache_meta_only_blocking(paths: &Paths, meta: CacheMeta) -> Resul
 }
 
 fn http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(30))
-        .build()
-        .context("failed to build HTTP client")
+    crate::core::http::client(crate::core::http::Proxy::System, Duration::from_secs(30))
 }
 
 /// 一次请求的结果。

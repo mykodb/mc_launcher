@@ -144,11 +144,10 @@ pub async fn open(path: &Path, cache_dir: Option<&Path>) -> Result<Pack> {
             .await?
         }
         PackKind::CurseForge => {
-            let client = reqwest::Client::builder()
-                .user_agent(concat!("mc_launcher/", env!("CARGO_PKG_VERSION")))
-                .timeout(Duration::from_secs(8))
-                .build()
-                .context("创建 HTTP 客户端失败")?;
+            let client = crate::core::http::client(
+                crate::core::http::Proxy::System,
+                Duration::from_secs(8),
+            )?;
             curse::parse(path, &client, cache_dir).await
         }
         PackKind::Plain => bail!("老式整合包暂未支持（{}）", path.display()),

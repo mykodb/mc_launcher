@@ -427,7 +427,13 @@ impl GuiApp {
                     self.notify(format!("更新完成：成功 {done} / 失败 {failed}"));
                 }
                 Event::MarketVersionsFailed { request, message } => {
-                    // 可能是主版本列表失败，也可能是某条依赖的版本列表失败。
+                    // 可能是市场主页的主版本列表失败（这批 loading 挂在 `market` 上），
+                    // 也可能是安装弹层里主版本 / 依赖的版本列表失败。
+                    if request == self.market.versions_request {
+                        self.market.versions_loading = false;
+                        self.notify(format!("获取游戏版本列表失败：{message}"));
+                        continue;
+                    }
                     if let Some(install) = &mut self.market_install {
                         if install.request == request {
                             install.loading = false;
@@ -563,9 +569,6 @@ impl GuiApp {
                     ));
                     self.page = Page::Home;
                     self.selected = Some(report.instance.clone());
-                }
-                Event::ModpackImportFailed { name, message } => {
-                    self.notify(format!("导入 {name} 失败：{message}"));
                 }
                 Event::Accounts(rows) => {
                     self.accounts = rows;

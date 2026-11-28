@@ -131,7 +131,7 @@ async fn worker(
                         Err(err) => {
                             emitter.send(Event::InstanceDeleteFailed {
                                 name,
-                                message: err.to_string(),
+                                message: format!("{err:#}"),
                             });
                             return;
                         }
@@ -143,7 +143,7 @@ async fn worker(
                         }
                         Err(err) => emitter.send(Event::InstanceDeleteFailed {
                             name,
-                            message: err.to_string(),
+                            message: format!("{err:#}"),
                         }),
                     }
                 });
@@ -182,7 +182,7 @@ async fn worker(
                         }
                         Err(err) => emitter.send(Event::Manifest {
                             versions: Vec::new(),
-                            error: Some(err.to_string()),
+                            error: Some(format!("{err:#}")),
                         }),
                     }
                 });
@@ -266,7 +266,7 @@ async fn worker(
                             }
                             // 「这个版本没有构建」不是网络错误，是要展示的结论；
                             // 只有真的取不到（超时、HTTP 失败）才算错误。
-                            let text = err.to_string();
+                            let text = format!("{err:#}");
                             let unsupported = text.contains("has no build for");
                             emitter.send(Event::LoaderVersions {
                                 request,
@@ -292,7 +292,7 @@ async fn worker(
                             emitter.send(Event::InstanceSaved(Box::new(instance)));
                             refresh_instances(&paths, &emitter);
                         }
-                        Err(err) => emitter.send(Event::InstanceSaveFailed(err.to_string())),
+                        Err(err) => emitter.send(Event::InstanceSaveFailed(format!("{err:#}"))),
                     }
                 });
             }
@@ -363,7 +363,7 @@ async fn worker(
                         }
                         Err(err) => emitter.send(Event::ModpackPreviewFailed {
                             request,
-                            message: err.to_string(),
+                            message: format!("{err:#}"),
                         }),
                     }
                 });
@@ -396,7 +396,7 @@ async fn worker(
                         Err(err) => {
                             emitter.send(Event::LoginFailed {
                                 request,
-                                message: err.to_string(),
+                                message: format!("{err:#}"),
                             });
                             return;
                         }
@@ -527,17 +527,10 @@ async fn worker(
                 let paths = paths.clone();
                 tokio::spawn(async move {
                     let verb = if enabled { "启用" } else { "禁用" };
-                    let _guard = match lock::acquire(&paths, &format!("mods {instance}")).await {
-                        Ok(guard) => guard,
-                        Err(err) => {
-                            emitter.send(Event::ModsChanged {
-                                verb,
-                                done: 0,
-                                keys: keys.clone(),
-                                failed: vec![err.to_string()],
-                            });
-                            return;
-                        }
+                    let Some(_guard) =
+                        mods_lock_or_report(&paths, &instance, &emitter, verb, keys.clone()).await
+                    else {
+                        return;
                     };
                     let outcome = crate::core::mods::set_enabled_many(&dir, &keys, enabled);
                     emitter.send(Event::ModsChanged {
@@ -557,17 +550,11 @@ async fn worker(
                 let emitter = emitter.clone();
                 let paths = paths.clone();
                 tokio::spawn(async move {
-                    let _guard = match lock::acquire(&paths, &format!("mods {instance}")).await {
-                        Ok(guard) => guard,
-                        Err(err) => {
-                            emitter.send(Event::ModsChanged {
-                                verb: "删除",
-                                done: 0,
-                                keys: keys.clone(),
-                                failed: vec![err.to_string()],
-                            });
-                            return;
-                        }
+                    let Some(_guard) =
+                        mods_lock_or_report(&paths, &instance, &emitter, "删除", keys.clone())
+                            .await
+                    else {
+                        return;
                     };
                     let outcome = crate::core::mods::remove_many(&dir, &keys);
                     // 删成功的文件要同步摘掉关系缓存里的记录，否则市场卡片会一直显示
@@ -599,17 +586,10 @@ async fn worker(
                 let emitter = emitter.clone();
                 let paths = paths.clone();
                 tokio::spawn(async move {
-                    let _guard = match lock::acquire(&paths, &format!("mods {instance}")).await {
-                        Ok(guard) => guard,
-                        Err(err) => {
-                            emitter.send(Event::ModsChanged {
-                                verb: "安装",
-                                done: 0,
-                                keys: Vec::new(),
-                                failed: vec![err.to_string()],
-                            });
-                            return;
-                        }
+                    let Some(_guard) =
+                        mods_lock_or_report(&paths, &instance, &emitter, "安装", Vec::new()).await
+                    else {
+                        return;
                     };
                     let mut done = 0;
                     let mut failed = Vec::new();
@@ -661,7 +641,7 @@ async fn worker(
                                     request,
                                     key: job.key,
                                     ok: false,
-                                    message: err.to_string(),
+                                    message: format!("{err:#}"),
                                 });
                             }
                             emitter.send(Event::ModUpdatesFinished {
@@ -973,7 +953,7 @@ async fn worker(
                     let _guard = match lock::acquire(&paths, &format!("mods {instance}")).await {
                         Ok(guard) => guard,
                         Err(err) => {
-                            let message = err.to_string();
+                            let message = format!("{err:#}");
                             cancels.lock().await.remove(&task);
                             emitter.send(Event::MarketInstallFailed {
                                 request,
@@ -1172,7 +1152,14 @@ async fn worker(
                 tokio::spawn(async move {
                     match crate::core::market::game_versions().await {
                         Ok(versions) => emitter.send(Event::MarketVersions { request, versions }),
-                        Err(err) => tracing::warn!(error = %err, "market versions failed"),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "market versions failed");
+                            // 不发事件的话主版本下拉会永远停在「加载中」。
+                            emitter.send(Event::MarketVersionsFailed {
+                                request,
+                                message: format!("{err:#}"),
+                            });
+                        }
                     }
                 });
             }
@@ -1334,6 +1321,7 @@ async fn launch_instance(
         task,
         reporter.clone(),
         cancel,
+        &cancels,
         &games,
     )
     .await;
@@ -1363,6 +1351,7 @@ async fn prepare_and_spawn(
     task: TaskId,
     reporter: Reporter,
     cancel: Cancel,
+    cancels: &CancelMap,
     games: &GameMap,
 ) -> anyhow::Result<()> {
     let config = Config::load(&paths.config_file());
@@ -1436,11 +1425,36 @@ async fn prepare_and_spawn(
     let slot: GameSlot = Arc::new(AsyncMutex::new(Some(process)));
     games.lock().await.insert(task, slot.clone());
 
+    // 槽位注册之前玩家就点了「取消」：那时 `Command::Cancel` 还找不到槽位，
+    // 只有取消令牌被置位。进程刚起来，这里补一刀，否则游戏会一直跑到自己退出。
+    if cancel.is_cancelled() {
+        let mut guard = slot.lock().await;
+        if let Some(process) = guard.as_mut()
+            && let Err(err) = process.kill().await
+        {
+            tracing::warn!(error = %err, "failed to kill game process after early cancel");
+        }
+    }
+
     let emitter = emitter.clone();
     let paths = paths.clone();
     let name = name.to_owned();
+    // `wait_for_exit` 负责游戏结束后的清理，所以两张表要跟着它一起进 spawn。
+    let cancels_for_exit = cancels.clone();
+    let games_for_exit = games.clone();
     tokio::spawn(async move {
-        wait_for_exit(task, name, paths, started, slot, cancel, emitter).await;
+        wait_for_exit(RunningGame {
+            task,
+            name,
+            paths,
+            started,
+            slot,
+            cancel,
+            emitter,
+            cancels: cancels_for_exit,
+            games: games_for_exit,
+        })
+        .await;
     });
     Ok(())
 }
@@ -1546,15 +1560,20 @@ async fn prepare_instance(
                 emitter.state(task, TaskState::Cancelled);
                 emitter.send(Event::InstanceCreateFailed("已取消".to_owned()));
             } else {
-                emitter.state(task, TaskState::Failed);
+                // 任务卡片需要错误文本（`State(Failed)` 不带）；弹层那条继续给
+                // 新建实例对话框显示，两者是不同界面，不算重复提示。
+                emitter.send(Event::Failed(task, text.clone()));
                 emitter.send(Event::InstanceCreateFailed(text));
             }
         }
     }
 }
 
-/// 每 500ms 看一眼进程；退出了就把 playtime 记上。
-async fn wait_for_exit(
+/// 一个正在跑的游戏进程，`wait_for_exit` 收尾时需要的一切。
+///
+/// 原先这些是一个 9 参数的函数；收到结构体里既过 clippy 的 7 参数线，
+/// 也让「进程 + 它对应的任务 / 取消令牌 / 两张表」在类型上绑成一件事。
+struct RunningGame {
     task: TaskId,
     name: String,
     paths: Paths,
@@ -1562,13 +1581,30 @@ async fn wait_for_exit(
     slot: GameSlot,
     cancel: Cancel,
     emitter: Emitter,
-) {
+    cancels: CancelMap,
+    games: GameMap,
+}
+
+/// 每 500ms 看一眼进程；退出了就把 playtime 记上，并把两张表里的登记摘干净。
+async fn wait_for_exit(game: RunningGame) {
+    let RunningGame {
+        task,
+        name,
+        paths,
+        started,
+        slot,
+        cancel,
+        emitter,
+        cancels,
+        games,
+    } = game;
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let finished = {
             let mut guard = slot.lock().await;
             let Some(process) = guard.as_mut() else {
-                return;
+                // 进程已经被别处取走（取消时 kill 掉了）：照样要收尾，不能直接 return。
+                break;
             };
             match process.try_wait() {
                 Ok(Some(_)) => guard.take(),
@@ -1595,9 +1631,46 @@ async fn wait_for_exit(
             }
             // 玩过时长变了，顺手刷新一下列表。
             refresh_instances(&paths, &emitter);
-            return;
+            break;
         }
     }
+    // 单一收尾点：不论进程是正常退出还是被别处取走，这两张表都要摘干净。
+    forget_game(task, &cancels, &games).await;
+}
+
+/// 拿实例的 mods 写锁；拿不到就按「一个文件都没动」上报一条 `ModsChanged` 并返回 `None`。
+///
+/// 启停 / 删除 / 批量装这三个命令的失败处理完全同构（同样的 `ModsChanged`、同样
+/// `done: 0`），区别只在 `verb` 和回填给界面的键。抽出来省掉三份一样的分支。
+async fn mods_lock_or_report(
+    paths: &Paths,
+    instance: &str,
+    emitter: &Emitter,
+    verb: &'static str,
+    keys: Vec<String>,
+) -> Option<crate::core::lock::LockGuard> {
+    match lock::acquire(paths, &format!("mods {instance}")).await {
+        Ok(guard) => Some(guard),
+        Err(err) => {
+            emitter.send(Event::ModsChanged {
+                verb,
+                done: 0,
+                keys,
+                // `{err:#}` 保留 anyhow 上下文链；`to_string()` 会把「为什么锁不上」丢掉。
+                failed: vec![format!("{err:#}")],
+            });
+            None
+        }
+    }
+}
+
+/// 游戏结束后把任务从取消表和进程槽位表里摘掉。
+///
+/// 这两张表原先只在「启动失败」分支清理，正常退出那条路径漏了：每成功启动一次
+/// 游戏就永久残留一条取消令牌和一个进程槽位，长会话里会一直涨。
+async fn forget_game(task: TaskId, cancels: &CancelMap, games: &GameMap) {
+    cancels.lock().await.remove(&task);
+    games.lock().await.remove(&task);
 }
 
 /// 把解析好的 `Pack` 变成弹窗要显示的东西（顺便保证实例名不撞车）。
@@ -1696,11 +1769,8 @@ async fn import_modpack(
                 emitter.state(task, TaskState::Cancelled);
                 emitter.notice(format!("已取消导入：{name}"));
             } else {
-                emitter.state(task, TaskState::Failed);
-                emitter.send(Event::ModpackImportFailed {
-                    name,
-                    message: text,
-                });
+                // 走统一失败通道：任务卡片能拿到错误文本，提示也只有一条。
+                emitter.send(Event::Failed(task, format!("导入 {name} 失败：{text}")));
             }
         }
     }

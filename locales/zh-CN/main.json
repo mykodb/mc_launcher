@@ -107,8 +107,6 @@
   "mods-tag-nested": "内嵌",
   "mods-tag-client-only": "仅客户端（声明）",
   "mods-tag-server-only": "仅服务端（声明）",
-  "mods-tag-client-only-inferred": "仅客户端（推断）",
-  "mods-tag-server-only-inferred": "仅服务端（推断）",
   "mods-tag-unknown": "未知",
   "mods-report-note": "{level}：{message}",
   "mods-report-empty": "mods 目录里没有 mod",

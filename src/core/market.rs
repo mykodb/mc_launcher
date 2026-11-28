@@ -27,7 +27,6 @@ use crate::core::paths::{safe_component, safe_file_name};
 const CURSEFORGE_BASE: &str = "https://mod.mcimirror.top/curseforge";
 /// Modrinth v2 的根地址（同一个镜像）。
 const MODRINTH_BASE: &str = "https://mod.mcimirror.top/modrinth";
-const USER_AGENT: &str = concat!("mc_launcher/", env!("CARGO_PKG_VERSION"));
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// CurseForge 的「模组」类目。
 const CURSEFORGE_CLASS_MODS: u32 = 6;
@@ -186,14 +185,8 @@ fn client() -> Result<&'static reqwest::Client> {
     if let Some(client) = CLIENT.get() {
         return Ok(client);
     }
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        // 国内镜像不需要「加速」：显式绕过代理，免得流量被送到国外节点反而更慢。
-        .no_proxy()
-        .timeout(REQUEST_TIMEOUT)
-        .pool_idle_timeout(std::time::Duration::from_secs(60))
-        .build()
-        .context("failed to build http client")?;
+    // 访问的是境内镜像，绕过系统代理：走代理只会被绕到境外节点，更慢。
+    let client = crate::core::http::client(crate::core::http::Proxy::Bypass, REQUEST_TIMEOUT)?;
     Ok(CLIENT.get_or_init(|| client))
 }
 
@@ -1265,16 +1258,15 @@ impl Drop for TempGuard {
 /// 下载文件用的大超时客户端（模组 jar 可能上百 MB）。
 fn download_client() -> Result<&'static reqwest::Client> {
     static CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
+    // 模组 jar 直连 CDN（国内访问 forgecdn / modrinth 的 CDN 本来就快），
+    // 不走系统代理：否则会被代理规则绕到国外节点，速度慢还容易在 TLS 里被断开。
     match CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            // 模组 jar 直连 CDN（国内访问 forgecdn / modrinth 的 CDN 本来就快），
-            // 不走系统代理：否则会被代理规则绕到国外节点，速度慢还容易在 TLS 里被断开。
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(600))
-            .build()
-            .map_err(|err| format!("http client init failed: {err}"))
+        crate::core::http::client_with_connect_timeout(
+            crate::core::http::Proxy::Bypass,
+            Duration::from_secs(600),
+            Duration::from_secs(15),
+        )
+        .map_err(|err| format!("http client init failed: {err:#}"))
     }) {
         Ok(client) => Ok(client),
         Err(message) => Err(anyhow::anyhow!("{message}")),

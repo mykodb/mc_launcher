@@ -107,8 +107,6 @@
   "mods-tag-nested": "nested",
   "mods-tag-client-only": "client only (declared)",
   "mods-tag-server-only": "server only (declared)",
-  "mods-tag-client-only-inferred": "client only (inferred)",
-  "mods-tag-server-only-inferred": "server only (inferred)",
   "mods-tag-unknown": "unknown",
   "mods-report-note": "{level}: {message}",
   "mods-report-empty": "no mods in the mods directory",

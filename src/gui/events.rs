@@ -321,8 +321,6 @@ pub enum Event {
     ModpackPreviewFailed { request: u64, message: String },
     /// 导入完成（`report` 里是统计）。
     ModpackImported(Box<ModpackReport>),
-    /// 导入失败。
-    ModpackImportFailed { name: String, message: String },
     /// 账号表（每次变化整份替换）。
     Accounts(Vec<AccountRow>),
     /// 设备码拿到了，界面把它显示出来。

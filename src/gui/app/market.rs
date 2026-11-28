@@ -830,10 +830,6 @@ impl GuiApp {
             },
         };
         let want = allowed && personal;
-        eprintln!(
-            "DBG flatten pid={project_id} allowed={allowed} node_forced={node_forced:?} dep.forced={:?} kind={:?} want={want}",
-            dep.forced_wanted, dep.kind
-        );
         // 这张卡是「被上级关闭」还是「自己关」：界面靠它区分提示语。
         dep.disabled_by_parent = !allowed;
         dep.including = want;

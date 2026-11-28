@@ -178,8 +178,6 @@ fn tag_label(tag: &mods::ModTag) -> String {
         mods::ModTag::Nested => tr!("mods-tag-nested"),
         mods::ModTag::ClientOnly => tr!("mods-tag-client-only"),
         mods::ModTag::ServerOnly => tr!("mods-tag-server-only"),
-        mods::ModTag::InferredSide(mods::Side::ClientOnly) => tr!("mods-tag-client-only-inferred"),
-        mods::ModTag::InferredSide(mods::Side::ServerOnly) => tr!("mods-tag-server-only-inferred"),
         mods::ModTag::Unknown => tr!("mods-tag-unknown"),
     }
 }

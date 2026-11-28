@@ -1265,7 +1265,6 @@ fn dependency_row(
             "点击一起安装"
         };
         if !over_version_area && response.on_hover_text(hint).clicked() {
-            eprintln!("DBG toggle clicked dep_index={dep_index} over={over_version_area}");
             *toggle_dep = Some(dep_index);
         }
     }

@@ -10,6 +10,7 @@ pub mod assets;
 pub mod auth;
 pub mod config;
 pub mod download;
+pub mod http;
 pub mod i18n;
 pub mod identify;
 pub mod install;

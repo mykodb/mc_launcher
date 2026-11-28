@@ -232,12 +232,11 @@ impl Downloader {
     }
 
     fn build(config: &Config, reporter: Reporter, cancel: Cancel, stage: Stage) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("mc_launcher/", env!("CARGO_PKG_VERSION")))
-            .timeout(HTTP_TIMEOUT)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .build()
-            .context("failed to create HTTP client")?;
+        let client = crate::core::http::client_with_connect_timeout(
+            crate::core::http::Proxy::System,
+            HTTP_TIMEOUT,
+            CONNECT_TIMEOUT,
+        )?;
         Ok(Self {
             client,
             sources: candidates(config),
