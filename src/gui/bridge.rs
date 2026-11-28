@@ -18,13 +18,12 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::core::launch::GameProcess;
 use crate::core::meta;
 use crate::core::modpack;
-use crate::core::progress::{Cancel, Progress, Reporter, Stage};
-use crate::core::{auth, download, instance, launch, loader, loader_cache, lock};
+use crate::core::progress::{Cancel, Reporter};
+use crate::core::{auth, download, instance, launch, loader, lock};
 use crate::{Config, Paths};
 
 use super::events::{
-    AccountRow, Command, Event, InstanceRow, LoaderVersionRow, ModpackPreview, ModpackReport,
-    TaskId, TaskState, VersionRow,
+    AccountRow, Command, Event, InstanceRow, ModpackPreview, ModpackReport, TaskId, TaskState,
 };
 
 /// 界面手里的发送端 + 接收端。
@@ -50,7 +49,7 @@ impl Bridge {
 
 /// 把事件塞进 channel 并唤醒界面。
 #[derive(Clone)]
-struct Emitter {
+pub(super) struct Emitter {
     events: Sender<Event>,
     ctx: egui::Context,
 }
@@ -70,11 +69,11 @@ impl Emitter {
     }
 }
 
-type GameSlot = Arc<AsyncMutex<Option<GameProcess>>>;
-type CancelMap = Arc<AsyncMutex<HashMap<TaskId, Cancel>>>;
-type GameMap = Arc<AsyncMutex<HashMap<TaskId, GameSlot>>>;
+pub(super) type GameSlot = Arc<AsyncMutex<Option<GameProcess>>>;
+pub(super) type CancelMap = Arc<AsyncMutex<HashMap<TaskId, Cancel>>>;
+pub(super) type GameMap = Arc<AsyncMutex<HashMap<TaskId, GameSlot>>>;
 /// 正在进行中的设备码登录：`(请求编号, 取消令牌)`。
-type LoginMap = Arc<AsyncMutex<Option<(u64, Cancel)>>>;
+pub(super) type LoginMap = Arc<AsyncMutex<Option<(u64, Cancel)>>>;
 
 /// 起后台线程。
 pub fn spawn(ctx: egui::Context, paths: Paths) -> Bridge {
@@ -101,6 +100,29 @@ pub fn spawn(ctx: egui::Context, paths: Paths) -> Bridge {
     }
 }
 
+mod handlers;
+
+use self::handlers::*;
+
+/// worker 各分支共用的上下文。
+///
+/// 里面装的都是 `Arc`（`Paths` 内部也是），克隆一次几乎不花钱，所以每个分支
+/// 都可以直接 `ctx.clone()` 交给 `tokio::spawn`——原先每个分支都要自己写
+/// `let emitter = emitter.clone(); let paths = paths.clone();` 再 spawn，
+/// 18 个分支重复同一套前缀。
+#[derive(Clone)]
+pub(super) struct Ctx {
+    pub(super) paths: Paths,
+    pub(super) emitter: Emitter,
+    pub(super) cancels: CancelMap,
+    pub(super) games: GameMap,
+    pub(super) logins: LoginMap,
+}
+
+/// 命令分派：每个分支只决定「要不要 spawn、交给哪个处理器」。
+///
+/// 具体逻辑在 [`handlers`] 里。要 spawn 的分支保留原来的后台执行语义；
+/// 不 spawn 的分支（刷新列表这类很快的操作）仍在事件循环里同步做完。
 async fn worker(
     ctx: egui::Context,
     paths: Paths,
@@ -111,81 +133,26 @@ async fn worker(
         events: events_tx,
         ctx,
     };
-    let cancels: CancelMap = Default::default();
-    let games: GameMap = Default::default();
-    let logins: LoginMap = Default::default();
+    let ctx = Ctx {
+        paths,
+        emitter,
+        cancels: Default::default(),
+        games: Default::default(),
+        logins: Default::default(),
+    };
 
-    refresh_instances(&paths, &emitter);
-    emitter.send(Event::Accounts(account_rows(&paths)));
+    refresh_instances(&ctx.paths, &ctx.emitter);
+    ctx.emitter.send(Event::Accounts(account_rows(&ctx.paths)));
 
     while let Some(command) = commands.recv().await {
         match command {
-            Command::RefreshInstances => refresh_instances(&paths, &emitter),
+            Command::RefreshInstances => handle_refresh_instances(&ctx),
             Command::DeleteInstance { name } => {
-                let emitter = emitter.clone();
-                let paths = paths.clone();
-                tokio::spawn(async move {
-                    let why = format!("delete {name}");
-                    let _guard = match crate::core::lock::acquire(&paths, &why).await {
-                        Ok(guard) => guard,
-                        Err(err) => {
-                            emitter.send(Event::InstanceDeleteFailed {
-                                name,
-                                message: format!("{err:#}"),
-                            });
-                            return;
-                        }
-                    };
-                    match crate::core::instance::remove(&paths, &name) {
-                        Ok(()) => {
-                            emitter.send(Event::InstanceDeleted(name));
-                            refresh_instances(&paths, &emitter);
-                        }
-                        Err(err) => emitter.send(Event::InstanceDeleteFailed {
-                            name,
-                            message: format!("{err:#}"),
-                        }),
-                    }
-                });
+                tokio::spawn(handle_delete_instance(ctx.clone(), name));
             }
-            Command::ReloadConfig => {}
+            Command::ReloadConfig => handle_reload_config(&ctx),
             Command::LoadManifest => {
-                let emitter = emitter.clone();
-                let paths = paths.clone();
-                tokio::spawn(async move {
-                    let config = Config::load(&paths.config_file());
-                    match meta::load_manifest(&config, &paths).await {
-                        Ok(outcome) => {
-                            let versions = outcome
-                                .manifest
-                                .versions
-                                .iter()
-                                .map(|version| VersionRow {
-                                    id: version.id.clone(),
-                                    kind: version.kind.mc_name(),
-                                    release: version.kind
-                                        == crate::core::version::VersionKind::Release,
-                                    snapshot: version.kind
-                                        == crate::core::version::VersionKind::Snapshot,
-                                    release_time: version.release_time.clone(),
-                                    installed: crate::core::install::version_json_path(
-                                        &paths,
-                                        &version.id,
-                                    )
-                                    .is_file(),
-                                })
-                                .collect();
-                            emitter.send(Event::Manifest {
-                                versions,
-                                error: None,
-                            });
-                        }
-                        Err(err) => emitter.send(Event::Manifest {
-                            versions: Vec::new(),
-                            error: Some(format!("{err:#}")),
-                        }),
-                    }
-                });
+                tokio::spawn(handle_load_manifest(ctx.clone()));
             }
             Command::LoaderVersions {
                 kind,
@@ -193,143 +160,28 @@ async fn worker(
                 request,
                 force,
             } => {
-                let emitter = emitter.clone();
-                let paths = paths.clone();
-                tokio::spawn(async move {
-                    let config = Config::load(&paths.config_file());
-                    let Some(downloader) = download::Downloader::new(&config).ok() else {
-                        emitter.send(Event::LoaderVersions {
-                            request,
-                            minecraft,
-                            versions: Vec::new(),
-                            error: Some("下载器初始化失败".to_owned()),
-                            cached_secs: None,
-                        });
-                        return;
-                    };
-                    // 加载器版本是否已经装过：目录名和 install 时算的一致。
-                    let installed_id = |exact: &str| match kind {
-                        instance::LoaderKind::NeoForge => format!("neoforge-{exact}"),
-                        instance::LoaderKind::Forge => format!("{minecraft}-forge-{exact}"),
-                        _ => loader::version_id(kind, &minecraft, exact).unwrap_or_default(),
-                    };
-                    let to_row = |version: crate::core::loader::LoaderVersion| {
-                        let id = installed_id(&version.version);
-                        LoaderVersionRow {
-                            installed: !id.is_empty()
-                                && crate::core::install::version_json_path(&paths, &id).is_file(),
-                            version: version.version,
-                            stable: version.stable,
-                        }
-                    };
-                    // 磁盘缓存优先：一天内的直接给，不再联网。
-                    if !force
-                        && let Some(hit) = loader_cache::load(&paths, kind, &minecraft)
-                        && hit.is_fresh()
-                    {
-                        {
-                            let versions = hit.versions.iter().cloned().map(to_row).collect();
-                            emitter.send(Event::LoaderVersions {
-                                request,
-                                minecraft,
-                                versions,
-                                error: None,
-                                cached_secs: Some(hit.age_secs()),
-                            });
-                            return;
-                        }
-                    }
-                    match loader::list_versions(&downloader, kind, &minecraft).await {
-                        Ok(versions) => {
-                            let _ = loader_cache::store(&paths, kind, &minecraft, &versions);
-                            let versions = versions.into_iter().map(to_row).collect();
-                            emitter.send(Event::LoaderVersions {
-                                request,
-                                minecraft,
-                                versions,
-                                error: None,
-                                cached_secs: None,
-                            });
-                        }
-                        Err(err) => {
-                            // 联网失败就退回旧缓存，至少还能建实例。
-                            if let Some(hit) = loader_cache::load(&paths, kind, &minecraft) {
-                                let versions = hit.versions.iter().cloned().map(to_row).collect();
-                                emitter.send(Event::LoaderVersions {
-                                    request,
-                                    minecraft,
-                                    versions,
-                                    error: None,
-                                    cached_secs: Some(hit.age_secs()),
-                                });
-                                return;
-                            }
-                            // 「这个版本没有构建」不是网络错误，是要展示的结论；
-                            // 只有真的取不到（超时、HTTP 失败）才算错误。
-                            let text = format!("{err:#}");
-                            let unsupported = text.contains("has no build for");
-                            emitter.send(Event::LoaderVersions {
-                                request,
-                                minecraft,
-                                versions: Vec::new(),
-                                error: if unsupported { None } else { Some(text) },
-                                cached_secs: None,
-                            });
-                        }
-                    }
-                });
+                tokio::spawn(handle_loader_versions(
+                    ctx.clone(),
+                    kind,
+                    minecraft,
+                    request,
+                    force,
+                ));
             }
             Command::SaveInstance { name, edits } => {
-                let emitter = emitter.clone();
-                let paths = paths.clone();
-                tokio::spawn(async move {
-                    let result = match lock::acquire(&paths, &format!("save {name}")).await {
-                        Ok(_guard) => instance::edit(&paths, &name, &edits),
-                        Err(err) => Err(err),
-                    };
-                    match result {
-                        Ok(instance) => {
-                            emitter.send(Event::InstanceSaved(Box::new(instance)));
-                            refresh_instances(&paths, &emitter);
-                        }
-                        Err(err) => emitter.send(Event::InstanceSaveFailed(format!("{err:#}"))),
-                    }
-                });
+                tokio::spawn(handle_save_instance(ctx.clone(), name, edits));
             }
             Command::RelationsBackfill {
                 instance_dir,
                 files,
                 stale,
             } => {
-                let emitter = emitter.clone();
-                let paths = paths.clone();
-                tokio::spawn(async move {
-                    let instance = instance_dir
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    // 一直持有到写完：和安装/删除 mods 的命令互斥，避免关系缓存丢更新。
-                    let _guard = match lock::acquire(&paths, &format!("relations {instance}")).await
-                    {
-                        Ok(guard) => guard,
-                        Err(err) => {
-                            tracing::warn!(error = %err, "relations backfill lock failed");
-                            emitter.send(Event::RelationsBackfilled { added: 0 });
-                            return;
-                        }
-                    };
-                    // sha1 要读整份 jar，别占着 tokio 的异步线程，丢给阻塞线程池。
-                    let cache_dir = paths.cache_dir();
-                    let added = tokio::task::spawn_blocking(move || {
-                        relations_backfill(&instance_dir, &cache_dir, files, stale)
-                    })
-                    .await
-                    .unwrap_or_else(|err| {
-                        tracing::warn!(error = %err, "relations backfill task join failed");
-                        0
-                    });
-                    emitter.send(Event::RelationsBackfilled { added });
-                });
+                tokio::spawn(handle_relations_backfill(
+                    ctx.clone(),
+                    instance_dir,
+                    files,
+                    stale,
+                ));
             }
             Command::CreateInstance {
                 task,
@@ -337,36 +189,9 @@ async fn worker(
                 version,
                 loader,
                 loader_version,
-            } => {
-                let cancels = cancels.clone();
-                tokio::spawn(prepare_instance(
-                    task,
-                    CreateRequest {
-                        name,
-                        version,
-                        loader,
-                        loader_version,
-                    },
-                    paths.clone(),
-                    emitter.clone(),
-                    cancels,
-                ));
-            }
+            } => handle_create_instance(&ctx, task, name, version, loader, loader_version),
             Command::LoadModpack { request, path } => {
-                let emitter = emitter.clone();
-                let paths = paths.clone();
-                tokio::spawn(async move {
-                    match modpack::open(&path, Some(&paths.cache_dir())).await {
-                        Ok(pack) => {
-                            let preview = modpack_preview(&paths, &path, &pack);
-                            emitter.send(Event::ModpackPreview { request, preview });
-                        }
-                        Err(err) => emitter.send(Event::ModpackPreviewFailed {
-                            request,
-                            message: format!("{err:#}"),
-                        }),
-                    }
-                });
+                tokio::spawn(handle_load_modpack(ctx.clone(), request, path));
             }
             Command::ImportModpack {
                 task,
@@ -374,148 +199,27 @@ async fn worker(
                 path,
                 name,
             } => {
-                let emitter = emitter.clone();
-                let paths = paths.clone();
-                let cancels = cancels.clone();
-                tokio::spawn(async move {
-                    import_modpack(task, request, path, name, paths, emitter, cancels).await;
-                });
+                tokio::spawn(handle_import_modpack(
+                    ctx.clone(),
+                    task,
+                    request,
+                    path,
+                    name,
+                ));
             }
-            Command::LoadAccounts => emitter.send(Event::Accounts(account_rows(&paths))),
+            Command::LoadAccounts => handle_load_accounts(&ctx),
             Command::Login { request } => {
-                let emitter = emitter.clone();
-                let paths = paths.clone();
-                let logins = logins.clone();
-                tokio::spawn(async move {
-                    // 上一次还没等到用户完成的，先让它退出轮询。
-                    if let Some((_, previous)) = logins.lock().await.take() {
-                        previous.cancel();
-                    }
-                    let pending = match auth::PendingLogin::start().await {
-                        Ok(pending) => pending,
-                        Err(err) => {
-                            emitter.send(Event::LoginFailed {
-                                request,
-                                message: format!("{err:#}"),
-                            });
-                            return;
-                        }
-                    };
-                    let code = pending.code().clone();
-                    let cancel = Cancel::new();
-                    *logins.lock().await = Some((request, cancel.clone()));
-                    emitter.send(Event::LoginCode {
-                        request,
-                        user_code: code.user_code,
-                        verification_uri: code.verification_uri,
-                        expires_in: code.expires_in,
-                    });
-
-                    let result = pending.finish(&cancel).await;
-
-                    // 还在等的是不是这一次？不是（超时/被新请求顶掉）就别动表。
-                    let mut current = logins.lock().await;
-                    if current.as_ref().is_some_and(|(id, _)| *id == request) {
-                        current.take();
-                    }
-                    drop(current);
-
-                    match result {
-                        Ok(account) => {
-                            let saved = match lock::acquire(&paths, "save account").await {
-                                Ok(_guard) => auth::save_account(&paths, &account),
-                                Err(err) => Err(err),
-                            };
-                            match saved {
-                                Ok(()) => {
-                                    emitter.send(Event::LoggedIn {
-                                        request,
-                                        account: account_row_of(&account, now_secs()),
-                                    });
-                                    emitter.send(Event::Accounts(account_rows(&paths)));
-                                }
-                                Err(err) => emitter.send(Event::LoginFailed {
-                                    request,
-                                    message: format!("账号写入失败：{err:#}"),
-                                }),
-                            }
-                        }
-                        Err(_) if cancel.is_cancelled() => emitter.send(Event::LoginFailed {
-                            request,
-                            message: "已取消登录".to_owned(),
-                        }),
-                        Err(err) => emitter.send(Event::LoginFailed {
-                            request,
-                            message: format!("{err:#}"),
-                        }),
-                    }
-                });
+                tokio::spawn(handle_login(ctx.clone(), request));
             }
-            Command::CancelLogin { request } => {
-                if let Some((id, cancel)) = logins.lock().await.as_ref()
-                    && *id == request
-                {
-                    cancel.cancel();
-                }
-            }
+            Command::CancelLogin { request } => handle_cancel_login(&ctx, request).await,
             Command::SetDefaultAccount { uuid } => {
-                let emitter = emitter.clone();
-                let paths = paths.clone();
-                tokio::spawn(async move {
-                    let result = match lock::acquire(&paths, "set default account").await {
-                        Ok(_guard) => {
-                            let mut accounts = auth::Accounts::load(&paths);
-                            if accounts.set_default(&uuid) {
-                                accounts.save(&paths)
-                            } else {
-                                Ok(())
-                            }
-                        }
-                        Err(err) => Err(err),
-                    };
-                    match result {
-                        Ok(()) => emitter.send(Event::Accounts(account_rows(&paths))),
-                        Err(err) => emitter.notice(format!("切换默认账号失败：{err:#}")),
-                    }
-                });
+                tokio::spawn(handle_set_default_account(ctx.clone(), uuid));
             }
             Command::RemoveAccount { uuid } => {
-                let emitter = emitter.clone();
-                let paths = paths.clone();
-                tokio::spawn(async move {
-                    let result = match lock::acquire(&paths, "remove account").await {
-                        Ok(_guard) => {
-                            let mut accounts = auth::Accounts::load(&paths);
-                            if accounts.remove(&uuid) {
-                                accounts.save(&paths)
-                            } else {
-                                Ok(())
-                            }
-                        }
-                        Err(err) => Err(err),
-                    };
-                    match result {
-                        Ok(()) => emitter.send(Event::Accounts(account_rows(&paths))),
-                        Err(err) => emitter.notice(format!("删除账号失败：{err:#}")),
-                    }
-                });
+                tokio::spawn(handle_remove_account(ctx.clone(), uuid));
             }
             Command::RefreshAccount { uuid } => {
-                let emitter = emitter.clone();
-                let paths = paths.clone();
-                tokio::spawn(async move {
-                    let result = match lock::acquire(&paths, "refresh account").await {
-                        Ok(_guard) => auth::refresh_account(&paths, &uuid).await,
-                        Err(err) => Err(err),
-                    };
-                    match result {
-                        Ok(account) => {
-                            emitter.notice(format!("{} 的登录已刷新", account.name));
-                            emitter.send(Event::Accounts(account_rows(&paths)));
-                        }
-                        Err(err) => emitter.notice(format!("刷新登录失败：{err:#}")),
-                    }
-                });
+                tokio::spawn(handle_refresh_account(ctx.clone(), uuid));
             }
             Command::SetModsEnabled {
                 instance,
@@ -523,23 +227,13 @@ async fn worker(
                 keys,
                 enabled,
             } => {
-                let emitter = emitter.clone();
-                let paths = paths.clone();
-                tokio::spawn(async move {
-                    let verb = if enabled { "启用" } else { "禁用" };
-                    let Some(_guard) =
-                        mods_lock_or_report(&paths, &instance, &emitter, verb, keys.clone()).await
-                    else {
-                        return;
-                    };
-                    let outcome = crate::core::mods::set_enabled_many(&dir, &keys, enabled);
-                    emitter.send(Event::ModsChanged {
-                        verb,
-                        done: outcome.done,
-                        keys: keys.clone(),
-                        failed: failure_texts(outcome.failed),
-                    });
-                });
+                tokio::spawn(handle_set_mods_enabled(
+                    ctx.clone(),
+                    instance,
+                    dir,
+                    keys,
+                    enabled,
+                ));
             }
             Command::DeleteMods {
                 instance,
@@ -547,76 +241,20 @@ async fn worker(
                 instance_dir,
                 keys,
             } => {
-                let emitter = emitter.clone();
-                let paths = paths.clone();
-                tokio::spawn(async move {
-                    let Some(_guard) =
-                        mods_lock_or_report(&paths, &instance, &emitter, "删除", keys.clone())
-                            .await
-                    else {
-                        return;
-                    };
-                    let outcome = crate::core::mods::remove_many(&dir, &keys);
-                    // 删成功的文件要同步摘掉关系缓存里的记录，否则市场卡片会一直显示
-                    // 「已安装」（`by_project()` 还认这个项目，但 mods/ 里已经没有文件）。
-                    let removed: Vec<String> = keys
-                        .iter()
-                        .filter(|key| !outcome.failed.iter().any(|(name, _)| name == *key))
-                        .cloned()
-                        .collect();
-                    if !removed.is_empty() {
-                        let mut relations = crate::core::relations::Relations::load(&instance_dir);
-                        if relations.remove_file_names(&removed) > 0 {
-                            let _ = relations.save(&instance_dir);
-                        }
-                    }
-                    emitter.send(Event::ModsChanged {
-                        verb: "删除",
-                        done: outcome.done,
-                        keys: keys.clone(),
-                        failed: failure_texts(outcome.failed),
-                    });
-                });
+                tokio::spawn(handle_delete_mods(
+                    ctx.clone(),
+                    instance,
+                    dir,
+                    instance_dir,
+                    keys,
+                ));
             }
             Command::InstallMods {
                 instance,
                 dir,
                 files,
             } => {
-                let emitter = emitter.clone();
-                let paths = paths.clone();
-                tokio::spawn(async move {
-                    let Some(_guard) =
-                        mods_lock_or_report(&paths, &instance, &emitter, "安装", Vec::new()).await
-                    else {
-                        return;
-                    };
-                    let mut done = 0;
-                    let mut failed = Vec::new();
-                    let mut installed = Vec::new();
-                    for file in &files {
-                        match crate::core::mods::install_file(file, &dir) {
-                            Ok(path) => {
-                                done += 1;
-                                if let Some(name) = path.file_name() {
-                                    installed.push(name.to_string_lossy().into_owned());
-                                }
-                            }
-                            Err(err) => failed.push(format!(
-                                "{}：{err:#}",
-                                file.file_name()
-                                    .map(|name| name.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| file.display().to_string())
-                            )),
-                        }
-                    }
-                    emitter.send(Event::ModsChanged {
-                        verb: "安装",
-                        done,
-                        keys: installed,
-                        failed,
-                    });
-                });
+                tokio::spawn(handle_install_mods(ctx.clone(), instance, dir, files));
             }
             Command::ModUpdate {
                 request,
@@ -625,70 +263,14 @@ async fn worker(
                 tmp_dir,
                 items,
             } => {
-                let emitter = emitter.clone();
-                let paths = paths.clone();
-                tokio::spawn(async move {
-                    let instance = instance_dir
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "unknown".to_owned());
-                    let total = items.len();
-                    let _guard = match lock::acquire(&paths, &format!("mods {instance}")).await {
-                        Ok(guard) => guard,
-                        Err(err) => {
-                            for job in items {
-                                emitter.send(Event::ModUpdateItem {
-                                    request,
-                                    key: job.key,
-                                    ok: false,
-                                    message: format!("{err:#}"),
-                                });
-                            }
-                            emitter.send(Event::ModUpdatesFinished {
-                                request,
-                                done: 0,
-                                failed: total,
-                            });
-                            return;
-                        }
-                    };
-                    let (mut done, mut failed) = (0usize, 0usize);
-                    for job in items {
-                        let key = job.key.clone();
-                        match crate::core::market::update_one(
-                            &job,
-                            &mods_dir,
-                            &instance_dir,
-                            &tmp_dir,
-                        )
-                        .await
-                        {
-                            Ok((file_name, _sha1)) => {
-                                done += 1;
-                                emitter.send(Event::ModUpdateItem {
-                                    request,
-                                    key,
-                                    ok: true,
-                                    message: file_name,
-                                });
-                            }
-                            Err(err) => {
-                                failed += 1;
-                                emitter.send(Event::ModUpdateItem {
-                                    request,
-                                    key,
-                                    ok: false,
-                                    message: format!("{err:#}"),
-                                });
-                            }
-                        }
-                    }
-                    emitter.send(Event::ModUpdatesFinished {
-                        request,
-                        done,
-                        failed,
-                    });
-                });
+                tokio::spawn(handle_mod_update(
+                    ctx.clone(),
+                    request,
+                    instance_dir,
+                    mods_dir,
+                    tmp_dir,
+                    items,
+                ));
             }
             Command::CheckModUpdates {
                 task,
@@ -697,80 +279,14 @@ async fn worker(
                 game_version,
                 loader,
             } => {
-                let emitter = emitter.clone();
-                tokio::spawn(async move {
-                    use futures_util::StreamExt;
-                    // 检查不算下载，但任务抽屉里同样要看到「查了 3/86、正在查谁」，
-                    // 所以先摆好总数，每回一条就记一次完成 + 下一条正在查。
-                    let total = items.len();
-                    let mut keys = std::collections::VecDeque::with_capacity(total);
-                    keys.extend(items.iter().map(|item| item.key.clone()));
-                    emitter.send(Event::Progress(
-                        task,
-                        Progress::StageStart {
-                            stage: Stage::Meta,
-                            total,
-                        },
-                    ));
-                    if let Some(first) = keys.front() {
-                        emitter.send(Event::Progress(
-                            task,
-                            Progress::FileStart {
-                                path: first.clone(),
-                                total_bytes: None,
-                            },
-                        ));
-                    }
-                    let mut stream = futures_util::stream::iter(items.into_iter().map(|item| {
-                        let game_version = game_version.clone();
-                        async move {
-                            let key = item.key.clone();
-                            let outcome =
-                                crate::core::market::check_update_one(item, &game_version, loader)
-                                    .await;
-                            (key, outcome)
-                        }
-                    }))
-                    .buffer_unordered(4);
-                    let mut failed = 0usize;
-                    while let Some((key, outcome)) = stream.next().await {
-                        keys.pop_front();
-                        // 并发 4 条，正在查的那几条都要显示出来。
-                        let current = keys.iter().take(4).cloned().collect::<Vec<_>>().join("、");
-                        emitter.send(Event::Progress(
-                            task,
-                            Progress::FileDone {
-                                path: key.clone(),
-                                ok: outcome.is_ok(),
-                                skipped: false,
-                            },
-                        ));
-                        if !current.is_empty() {
-                            emitter.send(Event::Progress(
-                                task,
-                                Progress::FileStart {
-                                    path: current,
-                                    total_bytes: None,
-                                },
-                            ));
-                        }
-                        match outcome {
-                            Ok(Some(update)) => {
-                                emitter.send(Event::ModUpdateFound { request, update });
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                failed += 1;
-                                emitter.send(Event::ModCheckFailed {
-                                    request,
-                                    key,
-                                    message: format!("{err:#}"),
-                                });
-                            }
-                        }
-                    }
-                    emitter.send(Event::ModCheckFinished { request, failed });
-                });
+                tokio::spawn(handle_check_mod_updates(
+                    ctx.clone(),
+                    task,
+                    request,
+                    items,
+                    game_version,
+                    loader,
+                ));
             }
             Command::MarketProjectVersions {
                 request,
@@ -779,32 +295,14 @@ async fn worker(
                 game_version,
                 loader,
             } => {
-                let emitter = emitter.clone();
-                tokio::spawn(async move {
-                    let outcome = tokio::time::timeout(
-                        std::time::Duration::from_secs(45),
-                        crate::core::market::project_versions(
-                            platform,
-                            &project_id,
-                            &game_version,
-                            loader,
-                        ),
-                    )
-                    .await;
-                    match outcome {
-                        Ok(Ok(versions)) => {
-                            emitter.send(Event::MarketProjectVersions { request, versions })
-                        }
-                        Ok(Err(err)) => emitter.send(Event::MarketVersionsFailed {
-                            request,
-                            message: format!("{err:#}"),
-                        }),
-                        Err(_) => emitter.send(Event::MarketVersionsFailed {
-                            request,
-                            message: "获取版本列表超时，点重试再试一次。".to_owned(),
-                        }),
-                    }
-                });
+                tokio::spawn(handle_market_project_versions(
+                    ctx.clone(),
+                    request,
+                    platform,
+                    project_id,
+                    game_version,
+                    loader,
+                ));
             }
             Command::MarketDepVersions {
                 request,
@@ -814,36 +312,15 @@ async fn worker(
                 game_version,
                 loader,
             } => {
-                let emitter = emitter.clone();
-                tokio::spawn(async move {
-                    let request_timeout = std::time::Duration::from_secs(45);
-                    let versions = tokio::time::timeout(
-                        request_timeout,
-                        crate::core::market::project_versions(
-                            platform,
-                            &project_id,
-                            &game_version,
-                            loader,
-                        ),
-                    )
-                    .await;
-                    match versions {
-                        Ok(Ok(versions)) => emitter.send(Event::MarketDepVersions {
-                            request,
-                            dep_request,
-                            project_id,
-                            versions,
-                        }),
-                        Ok(Err(err)) => emitter.send(Event::MarketVersionsFailed {
-                            request,
-                            message: format!("{err:#}"),
-                        }),
-                        Err(_) => emitter.send(Event::MarketVersionsFailed {
-                            request,
-                            message: "获取依赖版本超时，点重试再试一次。".to_owned(),
-                        }),
-                    }
-                });
+                tokio::spawn(handle_market_dep_versions(
+                    ctx.clone(),
+                    request,
+                    dep_request,
+                    project_id,
+                    platform,
+                    game_version,
+                    loader,
+                ));
             }
             Command::MarketDepIdentity {
                 request,
@@ -851,26 +328,13 @@ async fn worker(
                 project_id,
                 platform,
             } => {
-                let emitter = emitter.clone();
-                tokio::spawn(async move {
-                    // 名称/图标只是展示用，拿不到就不发事件，卡片保持占位，不影响安装。
-                    if let Some(identity) = tokio::time::timeout(
-                        std::time::Duration::from_secs(20),
-                        crate::core::market::project_identity(platform, &project_id),
-                    )
-                    .await
-                    .ok()
-                    .flatten()
-                    {
-                        emitter.send(Event::MarketDepIdentity {
-                            request,
-                            dep_request,
-                            project_id,
-                            title: identity.title,
-                            icon_url: identity.icon_url,
-                        });
-                    }
-                });
+                tokio::spawn(handle_market_dep_identity(
+                    ctx.clone(),
+                    request,
+                    dep_request,
+                    project_id,
+                    platform,
+                ));
             }
             Command::MarketCrossLink {
                 request,
@@ -879,16 +343,14 @@ async fn worker(
                 project_id,
                 title,
             } => {
-                let emitter = emitter.clone();
-                tokio::spawn(async move {
-                    let outcome = tokio::time::timeout(
-                        std::time::Duration::from_secs(40),
-                        crate::core::market::cross_link(platform, &project_id, &title),
-                    )
-                    .await;
-                    let link = outcome.ok().and_then(|result| result.ok()).flatten();
-                    emitter.send(Event::MarketCrossLink { request, key, link });
-                });
+                tokio::spawn(handle_market_cross_link(
+                    ctx.clone(),
+                    request,
+                    key,
+                    platform,
+                    project_id,
+                    title,
+                ));
             }
             Command::MarketProjectUrl {
                 request,
@@ -896,16 +358,13 @@ async fn worker(
                 platform,
                 project_id,
             } => {
-                let emitter = emitter.clone();
-                tokio::spawn(async move {
-                    let outcome = tokio::time::timeout(
-                        std::time::Duration::from_secs(30),
-                        crate::core::market::project_page(&platform, &project_id),
-                    )
-                    .await;
-                    let url = outcome.ok().and_then(|result| result.ok()).flatten();
-                    emitter.send(Event::MarketProjectUrl { request, key, url });
-                });
+                tokio::spawn(handle_market_project_url(
+                    ctx.clone(),
+                    request,
+                    key,
+                    platform,
+                    project_id,
+                ));
             }
             Command::MarketInstall {
                 task,
@@ -919,307 +378,38 @@ async fn worker(
                 project_id,
                 title,
             } => {
-                let emitter = emitter.clone();
-                let paths = paths.clone();
-                let cancels = cancels.clone();
-                tokio::spawn(async move {
-                    emitter.state(task, TaskState::Running);
-                    // 这次尝试装的全部项目（主件 + 依赖）：失败 / 取消时也要把界面上
-                    // 的「正在安装」摘干净，所以在 `all` 被消耗前先算一份。
-                    let mut attempted_projects: Vec<(crate::core::market::MarketPlatform, String)> =
-                        vec![(platform, project_id.clone())];
-                    for (dep_project, _) in &chosen {
-                        attempted_projects.push((platform, dep_project.clone()));
-                    }
-                    // 登记取消令牌：任务面板的「取消」在文件之间生效（单个文件下载不可中断）。
-                    let cancel = Cancel::new();
-                    cancels.lock().await.insert(task, cancel.clone());
-                    // 逐块字节进度直接灌给任务面板（速度、剩余时间由界面自己算）。
-                    // 只转发 Bytes：FileStart 由下面按「文件 + Content-Length」发，
-                    // 才能让任务知道当前这个文件下到哪儿了（进度条按字节推进）。
-                    let sink = emitter.clone();
-                    let mod_reporter = Reporter::new(move |progress| {
-                        if matches!(progress, Progress::Bytes { .. }) {
-                            sink.send(Event::Progress(task, progress));
-                        }
-                    });
-                    // 实例名就是实例目录名（实例按名字落在 `instances/<name>/`）。
-                    let instance = instance_dir
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "unknown".to_owned());
-                    // 和其他写 mods 的命令拿同一把锁，并一直持有到下载完成、rename
-                    // 进 mods/、关系缓存写完：避免和启停/删除/批量安装并发。
-                    let _guard = match lock::acquire(&paths, &format!("mods {instance}")).await {
-                        Ok(guard) => guard,
-                        Err(err) => {
-                            let message = format!("{err:#}");
-                            cancels.lock().await.remove(&task);
-                            emitter.send(Event::MarketInstallFailed {
-                                request,
-                                message: message.clone(),
-                                attempted_projects: attempted_projects.clone(),
-                            });
-                            emitter.send(Event::Failed(task, message));
-                            return;
-                        }
-                    };
-                    let tmp_dir = instance_dir.join(".mc_launcher").join("tmp");
-                    // 这次要装的文件 = **主件 + 玩家在弹层里勾选的依赖**，不多不少。
-                    //
-                    // 不再展开「依赖的依赖」：弹层上没列出来的东西，安装时就不该多出来。
-                    // 勾选与实装必须是同一份清单。
-                    // 主件在前，依赖按弹层里的顺序跟在后面。
-                    let mut all: Vec<(String, crate::core::market::MarketVersion)> = Vec::new();
-                    all.push((project_id, *version));
-                    for (dep_project, dep_version) in chosen {
-                        all.push((dep_project, *dep_version));
-                    }
-                    // 玩家明确跳过的项目（包括「必须」依赖）一律不装：勾选说了算。
-                    // 它们本来就不在 `chosen` 里，这里再兜一次，万一被塞进来也不下载。
-                    all.retain(|(dep_project, _)| {
-                        !skipped.iter().any(|skipped| skipped == dep_project)
-                    });
-
-                    // 装的文件数就是清单长度：发一次 Files 阶段，进度条的分母是准的。
-                    let total_files = all.len();
-                    emitter.send(Event::Progress(
-                        task,
-                        Progress::StageStart {
-                            stage: Stage::Files,
-                            total: total_files,
-                        },
-                    ));
-                    let mut relations = crate::core::relations::Relations::load(&instance_dir);
-                    let mut installed_names: Vec<String> = Vec::new();
-                    let mut installed_projects: Vec<(crate::core::market::MarketPlatform, String)> =
-                        Vec::new();
-                    for (order, (item_project, item)) in all.into_iter().enumerate() {
-                        // 取消在文件之间生效：正在下的那个文件会下完，后面的不再开始。
-                        if cancel.is_cancelled() {
-                            let _ = relations.save(&instance_dir);
-                            cancels.lock().await.remove(&task);
-                            emitter.send(Event::Cancelled(task));
-                            emitter.send(Event::MarketInstallFailed {
-                                request,
-                                message: "已取消安装".to_owned(),
-                                attempted_projects: attempted_projects.clone(),
-                            });
-                            return;
-                        }
-                        emitter.send(Event::Progress(
-                            task,
-                            Progress::FileStart {
-                                path: item.file_name.clone(),
-                                total_bytes: item.file_size,
-                            },
-                        ));
-                        match crate::core::market::install_version(
-                            &item,
-                            &dir,
-                            &tmp_dir,
-                            &mod_reporter,
-                            &cancel,
-                        )
-                        .await
-                        {
-                            Ok((path, sha1)) => {
-                                let file_name = path
-                                    .file_name()
-                                    .map(|name| name.to_string_lossy().into_owned())
-                                    .unwrap_or_default();
-                                // 主件带标题；依赖项标题回退用版本名占位。
-                                let entry_title = if order == 0 {
-                                    title.clone()
-                                } else {
-                                    item.name.clone()
-                                };
-                                relations.record(crate::core::relations::RelationEntry {
-                                    platform: crate::core::relations::platform_key(platform)
-                                        .to_owned(),
-                                    project_id: item_project.clone(),
-                                    version_id: item.id.clone(),
-                                    version_name: item.name.clone(),
-                                    title: entry_title,
-                                    file_name: file_name.clone(),
-                                    sha1,
-                                    dependencies: Vec::new(),
-                                    cross: None,
-                                    cross_checked: false,
-                                    url: None,
-                                });
-                                installed_names.push(file_name.clone());
-                                // 回报给界面的必须是**项目** id（`item.id` 是版本 id），
-                                // 否则界面上「刚安装」记到错误的键上，市场卡片还是显示未安装。
-                                installed_projects.push((platform, item_project.clone()));
-                                emitter.send(Event::Progress(
-                                    task,
-                                    Progress::FileDone {
-                                        path: file_name,
-                                        ok: true,
-                                        skipped: false,
-                                    },
-                                ));
-                            }
-                            Err(_) if cancel.is_cancelled() => {
-                                // 下载途中按了停止：半个文件已经被 TempGuard 清掉，
-                                // 这不是失败，报「已取消」，任务面板按取消收尾。
-                                let _ = relations.save(&instance_dir);
-                                cancels.lock().await.remove(&task);
-                                emitter.send(Event::Cancelled(task));
-                                emitter.send(Event::MarketInstallFailed {
-                                    request,
-                                    message: "已取消安装".to_owned(),
-                                    attempted_projects: attempted_projects.clone(),
-                                });
-                                return;
-                            }
-                            Err(err) => {
-                                // 某个文件装不上：已落盘的部分保留（下次重试会按已装跳过），
-                                // 只把失败原因报回界面，不再写坏本次的关系缓存。
-                                let _ = relations.save(&instance_dir);
-                                cancels.lock().await.remove(&task);
-                                let message =
-                                    format!("安装 {name} 失败：{err:#}", name = item.name);
-                                emitter.send(Event::MarketInstallFailed {
-                                    request,
-                                    message: message.clone(),
-                                    attempted_projects: attempted_projects.clone(),
-                                });
-                                emitter.send(Event::Failed(task, message));
-                                return;
-                            }
-                        }
-                    }
-                    let _ = relations.save(&instance_dir);
-                    cancels.lock().await.remove(&task);
-                    tracing::info!(count = installed_names.len(), "market install batch done");
-                    let count = installed_names.len();
-                    emitter.send(Event::MarketInstallDone {
-                        request,
-                        file_names: installed_names,
-                        installed_projects,
-                        attempted_projects,
-                    });
-                    emitter.state(task, TaskState::Succeeded);
-                    emitter.notice(if count > 1 {
-                        format!("已安装 {count} 个（含依赖）")
-                    } else {
-                        "安装完成".to_owned()
-                    });
-                });
+                tokio::spawn(handle_market_install(
+                    ctx.clone(),
+                    task,
+                    request,
+                    version,
+                    chosen,
+                    skipped,
+                    dir,
+                    instance_dir,
+                    platform,
+                    project_id,
+                    title,
+                ));
             }
             Command::MarketSearch { request, query } => {
-                let emitter = emitter.clone();
-                tokio::spawn(async move {
-                    // 兜底超时：镜像偶尔会挂着不返回，界面不能一直显示「正在搜索…」。
-                    let outcome = tokio::time::timeout(
-                        std::time::Duration::from_secs(45),
-                        crate::core::market::search(&query),
-                    )
-                    .await;
-                    match outcome {
-                        Ok(Ok(page)) => emitter.send(Event::MarketResults {
-                            request,
-                            page: Box::new(page),
-                        }),
-                        Ok(Err(err)) => emitter.send(Event::MarketFailed {
-                            request,
-                            message: format!("{err:#}"),
-                        }),
-                        Err(_) => emitter.send(Event::MarketFailed {
-                            request,
-                            message: "请求超时，镜像可能暂时不可用，点「重试」再试一次。"
-                                .to_owned(),
-                        }),
-                    }
-                });
+                tokio::spawn(handle_market_search(ctx.clone(), request, query));
             }
             Command::MarketCategories {
                 request,
                 platform,
-                game_version: _,
-                loader: _,
-            } => {
-                let categories = crate::core::market::categories(platform);
-                emitter.send(Event::MarketCategories {
-                    request,
-                    categories,
-                });
-            }
+                game_version,
+                loader,
+            } => handle_market_categories(&ctx, request, platform, game_version, loader),
             Command::MarketVersions { request } => {
-                let emitter = emitter.clone();
-                tokio::spawn(async move {
-                    match crate::core::market::game_versions().await {
-                        Ok(versions) => emitter.send(Event::MarketVersions { request, versions }),
-                        Err(err) => {
-                            tracing::warn!(error = %err, "market versions failed");
-                            // 不发事件的话主版本下拉会永远停在「加载中」。
-                            emitter.send(Event::MarketVersionsFailed {
-                                request,
-                                message: format!("{err:#}"),
-                            });
-                        }
-                    }
-                });
+                tokio::spawn(handle_market_versions(ctx.clone(), request));
             }
             Command::MarketIcon { key, url } => {
-                let emitter = emitter.clone();
-                let paths = paths.clone();
-                tokio::spawn(async move {
-                    // 共享进程内唯一的客户端，别每张图标都重新建连接池/TLS 会话。
-                    let client = match crate::core::identify::client() {
-                        Ok(client) => client,
-                        Err(err) => {
-                            tracing::warn!(error = %err, "market icon client init failed");
-                            emitter.send(Event::MarketIcon { key, ok: false });
-                            return;
-                        }
-                    };
-                    let icon = match crate::core::identify::fetch_icon(&client, &url).await {
-                        Ok(bytes) => crate::core::identify::IconImage::decode(&bytes),
-                        Err(err) => {
-                            tracing::warn!(error = %err, key = %key, "market icon fetch failed");
-                            None
-                        }
-                    };
-                    // 成功和失败都要发事件：界面靠它清 `market_icons_pending`，
-                    // 失败还要记住别再重试，不然这张图标会永远卡在「加载中」。
-                    match icon {
-                        Some(icon) => {
-                            crate::core::identify::save_icon(&paths.cache_dir(), &key, &icon);
-                            emitter.send(Event::MarketIcon { key, ok: true });
-                        }
-                        None => {
-                            emitter.send(Event::MarketIcon { key, ok: false });
-                        }
-                    }
-                });
+                tokio::spawn(handle_market_icon(ctx.clone(), key, url));
             }
-            Command::Cancel { task } => {
-                let cancel = cancels.lock().await.get(&task).cloned();
-                if let Some(cancel) = cancel {
-                    cancel.cancel();
-                }
-                // 游戏在跑的话，取消等于关掉进程。
-                let slot = games.lock().await.get(&task).cloned();
-                if let Some(slot) = slot {
-                    let mut guard = slot.lock().await;
-                    if let Some(process) = guard.as_mut()
-                        && let Err(err) = process.kill().await
-                    {
-                        tracing::warn!(error = %err, "failed to kill game process");
-                    }
-                }
-            }
+            Command::Cancel { task } => handle_cancel(&ctx, task).await,
             Command::Launch { task, instance } => {
-                let emitter = emitter.clone();
-                let paths = paths.clone();
-                let cancels = cancels.clone();
-                let games = games.clone();
-                tokio::spawn(async move {
-                    launch_instance(task, instance, paths, emitter, cancels, games).await;
-                });
+                tokio::spawn(handle_launch(ctx.clone(), task, instance));
             }
         }
     }
@@ -1283,7 +473,7 @@ fn account_rows(paths: &Paths) -> Vec<AccountRow> {
         .collect()
 }
 
-fn account_row_of(account: &auth::Account, now: u64) -> AccountRow {
+pub(super) fn account_row_of(account: &auth::Account, now: u64) -> AccountRow {
     AccountRow {
         name: account.name.clone(),
         uuid: account.uuid.clone(),
@@ -1463,7 +653,7 @@ async fn prepare_and_spawn(
 ///
 /// 建实例本身只要几毫秒，真正耗时的是下载版本 json、客户端 jar、库、资源
 /// 文件，以及跑加载器安装器。这些都放进任务列表里，用户能看到进度，也能取消。
-struct CreateRequest {
+pub(super) struct CreateRequest {
     name: String,
     version: String,
     loader: crate::core::instance::LoaderKind,
@@ -1674,7 +864,7 @@ async fn forget_game(task: TaskId, cancels: &CancelMap, games: &GameMap) {
 }
 
 /// 把解析好的 `Pack` 变成弹窗要显示的东西（顺便保证实例名不撞车）。
-fn modpack_preview(paths: &Paths, path: &Path, pack: &modpack::Pack) -> ModpackPreview {
+pub(super) fn modpack_preview(paths: &Paths, path: &Path, pack: &modpack::Pack) -> ModpackPreview {
     let base = pack.default_instance_name();
     let mut name = base.clone();
     let mut suffix = 2;
@@ -1798,7 +988,7 @@ fn saved_account(paths: &Paths) -> Option<auth::Account> {
         .cloned()
 }
 
-fn now_secs() -> u64 {
+pub(super) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
