@@ -1117,6 +1117,8 @@ fn dependency_row(
     let mut version_rect: Option<egui::Rect> = None;
     // 版本框里显示的完整文案（框内可能被截断），悬停提示要用。
     let mut version_label: Option<String> = None;
+    // 版本框文字被截断了吗（只有截断时才挂悬浮全名）。
+    let mut version_truncated = false;
     // 卡片底色统一（所有行一样）；装/不装只由「圆点 + 版本框」表达。
     //
     // 缩进放在**卡片外面**：子依赖的卡片本身右移并变窄，看起来才是「嵌在父级
@@ -1241,7 +1243,10 @@ fn dependency_row(
                             // 不安装：名字变淡，和灰底一致。
                             palette.text_dim
                         };
-                        ui.add(
+                        // 只有名字被折叠（补了省略号）时才挂悬浮全名；没折叠的话
+                        // 整行都顶着一条重复的提示，反而挡视线。
+                        let name_truncated = needs_full_name_hint(&shown, &dep.title);
+                        let name_response = ui.add(
                             egui::Label::new(
                                 egui::RichText::new(shown)
                                     .size(theme::FONT_BODY)
@@ -1249,8 +1254,10 @@ fn dependency_row(
                                     .color(name_color),
                             )
                             .truncate(),
-                        )
-                        .on_hover_text(&dep.title);
+                        );
+                        if name_truncated {
+                            name_response.on_hover_text(&dep.title);
+                        }
                         // 两个平台都有这个项目：提前提醒「装哪边都行，别各装一份」。
                         if let Some(cross) = &dep.cross {
                             let label = format!(
@@ -1281,9 +1288,11 @@ fn dependency_row(
                                         .color(palette.accent),
                                 );
                             } else {
-                                let (rect, label) = draw_version_area(ui, palette, dep, installing);
+                                let (rect, label, truncated) =
+                                    draw_version_area(ui, palette, dep, installing);
                                 version_rect = Some(rect);
                                 version_label = Some(label);
+                                version_truncated = truncated;
                             }
                             ui.add_space(theme::SPACE_2);
                             if !badge_text.is_empty() {
@@ -1336,15 +1345,7 @@ fn dependency_row(
         if response.hovered() && !over_version_area {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let hint = if on {
-            match dep.kind {
-                DependencyKind::Required => "点击跳过（缺了它游戏可能启动不了）",
-                _ => "点击跳过这个可选依赖",
-            }
-        } else {
-            "点击一起安装"
-        };
-        if !over_version_area && response.on_hover_text(hint).clicked() {
+        if !over_version_area && response.clicked() {
             *toggle_dep = Some(dep_index);
         }
     }
@@ -1357,7 +1358,11 @@ fn dependency_row(
             dep,
             dep_index,
             installing,
-            VersionBox { rect, label },
+            VersionBox {
+                rect,
+                label,
+                truncated: version_truncated,
+            },
             selections,
             pick_dep,
         );
@@ -1380,6 +1385,13 @@ struct RowBoxes {
     card: egui::Rect,
     /// 版本框的矩形；正在安装或已安装时是 `None`。
     version: Option<egui::Rect>,
+}
+
+/// 文字被折叠（`fit_text` 补了省略号）时才需要挂悬浮全名。
+///
+/// 没折叠时整块都顶着一条重复的提示，既挡视线又没信息量。
+fn needs_full_name_hint(shown: &str, full: &str) -> bool {
+    shown != full
 }
 
 /// 依赖列表的可视高度：只取整行，避免卡片被切断。
@@ -1427,7 +1439,7 @@ fn draw_version_area(
     palette: &theme::Palette,
     dep: &DepChoice,
     installing: bool,
-) -> (egui::Rect, String) {
+) -> (egui::Rect, String, bool) {
     let on = dep.including && !dep.installed;
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(DEP_VERSION_WIDTH, theme::CONTROL_HEIGHT),
@@ -1502,7 +1514,7 @@ fn draw_version_area(
             egui::Stroke::NONE,
         ));
     }
-    (rect, label)
+    (rect, label.clone(), needs_full_name_hint(&shown, &label))
 }
 
 /// 版本框的交互与下拉：**必须在整卡点击注册之后调用**（见 [`draw_version_area`]）。
@@ -1512,7 +1524,10 @@ fn draw_version_area(
 /// 版本框画在哪儿、悬停提示什么——由 [`draw_version_area`] 交回来。
 struct VersionBox<'a> {
     rect: egui::Rect,
+    /// 完整文案（框里显示的可能是截断版）。
     label: &'a str,
+    /// 框内文字是否被截断——只有截断了才值得挂悬浮提示。
+    truncated: bool,
 }
 
 fn version_dropdown(
@@ -1524,7 +1539,11 @@ fn version_dropdown(
     selections: &mut [usize],
     pick_dep: &mut Option<(usize, usize)>,
 ) {
-    let VersionBox { rect, label } = version_box;
+    let VersionBox {
+        rect,
+        label,
+        truncated,
+    } = version_box;
     if !version_box_can_open(dep, installing) {
         // 没版本可选的（还在加载 / 加载失败 / 不安装 / 已安装）不注册交互：
         // 这次点击自然落回整卡，该切装/不装的切换、该无反应的无反应。
@@ -1537,7 +1556,11 @@ fn version_dropdown(
         .scope_id()
         .with(("dep_version", dep.project_id.as_str(), dep_index));
     let response = ui.interact(rect, id, egui::Sense::click());
-    let response = response.on_hover_text(label);
+    let response = if truncated {
+        response.on_hover_text(label)
+    } else {
+        response
+    };
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -1954,6 +1977,18 @@ mod tests {
         ///
         /// 那个函数按「卡片高 = 控件高 + 内边距 + 边框」推算行距；这里用真实渲染
         /// 出来的高度对账，改了内边距/控件高而忘了同步公式时这条会先失败。
+        /// 「要不要挂悬浮全名」的规则：只有文字被折叠（补了省略号）才要。
+        #[test]
+        fn hint_only_when_text_was_truncated() {
+            use super::super::needs_full_name_hint;
+
+            // 没超宽：`fit_text` 原样返回，不该提示。
+            assert!(!needs_full_name_hint("Sodium", "Sodium"));
+            // 超宽：补了省略号，提示完整名字。
+            assert!(needs_full_name_hint("Apothic Attri…", "Apothic Attributes"));
+            assert!(needs_full_name_hint("…", "Very Long Mod Name"));
+        }
+
         #[test]
         fn card_height_matches_the_layout_formula() {
             use crate::gui::theme::{CONTROL_HEIGHT, SPACE_2};
