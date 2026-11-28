@@ -48,16 +48,6 @@ impl GuiApp {
             && at.elapsed() < MOD_UPDATE_MIN_GAP
     }
 
-    /// 从「刷新」到下一次真的联网检查还要等多久（已经可以查时返回 `None`）。
-    /// 只在结果确实属于当前实例时才有冷却，换了实例随时可以重查。
-    pub fn mods_updates_cooldown(&self) -> Option<std::time::Duration> {
-        let (at, checked) = self.mods_updates_checked_at?;
-        if checked == 0 || self.mods_updates_scope.as_deref() != Some(&self.instance_scope_key()) {
-            return None;
-        }
-        MOD_UPDATE_MIN_GAP.checked_sub(at.elapsed())
-    }
-
     /// 距离上次检查过了多久（弹窗里显示「上次检查 N 分钟前」；`None` 表示这个实例还没查过）。
     pub fn mods_updates_age(&self) -> Option<std::time::Duration> {
         let (at, _) = self.mods_updates_checked_at?;

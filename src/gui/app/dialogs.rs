@@ -424,7 +424,6 @@ impl GuiApp {
             .cloned()
             .collect();
         entries.sort_by(|a, b| a.key.cmp(&b.key));
-        let cooldown = self.mods_updates_cooldown();
         let age = self.mods_updates_age();
         let checked = self
             .mods_updates_checked_at
@@ -453,17 +452,12 @@ impl GuiApp {
                     );
                     // 检查信息靠右：上次什么时候查的、这次是缓存还是刚联网查的。
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // 「刷新」= 立即联网重查，不受缓存冷却限制；缓存那条路只走
+                        // 「更新」按钮（`open_mod_updates`）。
                         let label = if self.mods_updates_loading {
                             "检查中…".to_owned()
                         } else {
-                            match cooldown {
-                                // 冷却中就把「还有多久能重查」直接写在按钮上。
-                                Some(left) => format!(
-                                    "刷新（{} 后）",
-                                    crate::gui::tasks::format_duration(left)
-                                ),
-                                None => "刷新".to_owned(),
-                            }
+                            "刷新".to_owned()
                         };
                         let enabled = !self.mods_updates_loading;
                         if ui
@@ -479,9 +473,8 @@ impl GuiApp {
                                 .corner_radius(egui::CornerRadius::same(theme::RADIUS_BUTTON))
                                 .min_size(egui::vec2(0.0, theme::CONTROL_HEIGHT)),
                             )
-                            .on_hover_text("重新联网检查一遍（5 分钟内手动刷新会被忽略）")
+                            .on_hover_text("立即重新联网检查一遍")
                             .clicked()
-                            && cooldown.is_none()
                         {
                             refresh = true;
                         }
@@ -739,7 +732,7 @@ impl GuiApp {
             self.start_mod_updates();
         }
         if refresh {
-            // 弹窗里手动刷新 = 强制重查，但同样受最小间隔约束（连点不重复打接口）。
+            // 「刷新」= 立即联网重查，不查缓存、不受最小间隔约束（要连点就连点）。
             self.start_mod_update_check();
         }
         if close {
