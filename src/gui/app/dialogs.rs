@@ -219,21 +219,6 @@ impl GuiApp {
                             &mut picked,
                         );
                     }
-                    if let Some(version) =
-                        state.selected.and_then(|index| state.versions.get(index))
-                    {
-                        ui.add_space(theme::SPACE_2);
-                        let size = version
-                            .file_size
-                            .map(crate::gui::pages::format_size)
-                            .unwrap_or_default();
-                        theme::hint(
-                            ui,
-                            palette,
-                            &format!("将下载：{}  {size}", version.file_name),
-                        );
-                    }
-
                     // 依赖清单：主版本选好后，把它声明的依赖（必须/可选）逐张卡片列出。
                     // 卡片排成网格式的两列自适布局，长版本名也不会把弹层撑宽。
                     if state.selected.is_some() && !state.deps.is_empty() {
