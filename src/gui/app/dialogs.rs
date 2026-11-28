@@ -681,13 +681,6 @@ impl GuiApp {
                                             self.mods_updates_checked.remove(&update.key);
                                         }
                                     }
-                                    // 悬停提示：告诉用户这里的点是「更新/跳过」。
-                                    let hint = if checked {
-                                        "点一下跳过这个更新"
-                                    } else {
-                                        "点一下更新这个模组"
-                                    };
-                                    response.on_hover_text(hint);
                                 }
 
                                 if let Some(status) = self.mods_updates_status.get(&update.key) {
