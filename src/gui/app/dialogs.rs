@@ -1117,6 +1117,10 @@ fn dependency_row(
     let mut version_rect: Option<egui::Rect> = None;
     // 版本框里显示的完整文案（框内可能被截断），悬停提示要用。
     let mut version_label: Option<String> = None;
+    // 仅测试用：图标 / 状态点 / 名称的矩形，用来验垂直居中。
+    let mut icon_box: Option<egui::Rect> = None;
+    let mut dot_box: Option<egui::Rect> = None;
+    let mut name_box: Option<egui::Rect> = None;
     // 版本框文字被截断了吗（只有截断时才挂悬浮全名）。
     let mut version_truncated = false;
     // 卡片底色统一（所有行一样）；装/不装只由「圆点 + 版本框」表达。
@@ -1135,6 +1139,9 @@ fn dependency_row(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
+                        // 先把行高钉成控件高：右对齐那块（版本框）会占满可用高度，
+                        // 若先放图标/名称再由它把行撑高，那些元素会停在顶边、看着没居中。
+                        ui.set_min_height(theme::CONTROL_HEIGHT);
                         // 从左到右固定顺序：[图标][状态点][名称(限长)][徽标][剩余][版本区]。
                         // 「必须/可选」在版本区前面，位置每行一致。
                         let badge_text = match dep.kind {
@@ -1176,6 +1183,7 @@ fn dependency_row(
                         let size = 20.0;
                         let (icon_rect, _) =
                             ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+                        icon_box = Some(icon_rect);
                         match icon {
                             Some(texture) => {
                                 ui.painter().image(
@@ -1213,6 +1221,7 @@ fn dependency_row(
                         // ---- 状态点：小记号，实心 = 会装，空心 = 不装（不用彩色） ----
                         let (dot_rect, _) =
                             ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                        dot_box = Some(dot_rect);
                         if installing {
                             // 正在装着：用强调色区别于「会装 / 不装」两种静态状态。
                             ui.painter()
@@ -1255,6 +1264,7 @@ fn dependency_row(
                             )
                             .truncate(),
                         );
+                        name_box = Some(name_response.rect);
                         if name_truncated {
                             name_response.on_hover_text(&dep.title);
                         }
@@ -1372,6 +1382,9 @@ fn dependency_row(
     RowBoxes {
         card: response.rect,
         version: version_rect,
+        icon: icon_box,
+        dot: dot_box,
+        name: name_box,
     }
 }
 
@@ -1385,6 +1398,10 @@ struct RowBoxes {
     card: egui::Rect,
     /// 版本框的矩形；正在安装或已安装时是 `None`。
     version: Option<egui::Rect>,
+    /// 下面三个只为「垂直居中」这类版式断言服务。
+    icon: Option<egui::Rect>,
+    dot: Option<egui::Rect>,
+    name: Option<egui::Rect>,
 }
 
 /// 文字被折叠（`fit_text` 补了省略号）时才需要挂悬浮全名。
@@ -1987,6 +2004,57 @@ mod tests {
             // 超宽：补了省略号，提示完整名字。
             assert!(needs_full_name_hint("Apothic Attri…", "Apothic Attributes"));
             assert!(needs_full_name_hint("…", "Very Long Mod Name"));
+        }
+
+        /// 卡片里的图标 / 状态点 / 名称 / 版本框都要垂直居中。
+        #[test]
+        fn row_parts_are_vertically_centered() {
+            let mut harness = Harness::new_ui_state(
+                |ui, out: &mut Vec<(&'static str, f32, f32)>| {
+                    theme::install_fonts(ui.ctx());
+                    theme::apply(ui.ctx(), &theme::DARK);
+                    let mut selections = vec![0usize; 1];
+                    let mut toggle = None;
+                    let mut pick = None;
+                    let row = dependency_row(
+                        ui,
+                        &theme::DARK,
+                        &dep_with(true, true),
+                        0,
+                        None,
+                        false,
+                        &mut selections,
+                        &mut toggle,
+                        &mut pick,
+                    );
+                    let cy = row.card.center().y;
+                    out.push(("card", cy, cy));
+                    if let Some(r) = row.icon {
+                        out.push(("icon", r.center().y, cy));
+                    }
+                    if let Some(r) = row.dot {
+                        out.push(("dot", r.center().y, cy));
+                    }
+                    if let Some(r) = row.name {
+                        out.push(("name", r.center().y, cy));
+                    }
+                    if let Some(r) = row.version {
+                        out.push(("version", r.center().y, cy));
+                    }
+                },
+                Vec::new(),
+            );
+            harness.set_size(egui::vec2(600.0, 120.0));
+            harness.run();
+
+            let rows = harness.state().clone();
+            assert!(rows.len() >= 5, "图标/点/名称/版本框都应画出来：{rows:?}");
+            for (what, actual, expected) in rows {
+                assert!(
+                    (actual - expected).abs() < 1.0,
+                    "{what} 的中心 {actual} 应等于卡片中心 {expected}"
+                );
+            }
         }
 
         #[test]
