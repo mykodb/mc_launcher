@@ -1226,7 +1226,7 @@ fn dependency_row(
                                 .color(palette.accent),
                         );
                     } else {
-                        let (rect, label) = draw_version_area(ui, palette, dep);
+                        let (rect, label) = draw_version_area(ui, palette, dep, installing);
                         version_rect = Some(rect);
                         version_label = Some(label);
                     }
@@ -1244,16 +1244,18 @@ fn dependency_row(
         })
         .response;
 
-    // 整卡点击切换：版本区那一块不参与。
-    // `interact` 只认整卡矩形，分不清「点在版本框边上」，所以这里用指针位置判断：
-    // 指针不在版本区内才允许切换，落在版本区内一律交给版本下拉自己处理。
+    // 整卡点击切换：版本区那一块不参与——**但只在它确实是个版本选择区时**。
+    // 不安装时版本框不属于安装区，点它就等于「我要装」，要交回整卡切换。
+    // `interact` 只认整卡矩形，分不清「点在版本框边上」，所以这里用指针位置判断。
+    let version_is_zone = version_box_is_zone(dep, installing);
     if clickable {
-        // 指针是否停在版本区上（悬停与按下都按这个算）。
-        let over_version_area = version_rect.is_some_and(|rect| {
-            ui.ctx()
-                .pointer_latest_pos()
-                .is_some_and(|pos| rect.contains(pos))
-        });
+        // 指针是否停在「版本选择区」里（悬停与按下都按这个算）。
+        let over_version_area = version_is_zone
+            && version_rect.is_some_and(|rect| {
+                ui.ctx()
+                    .pointer_latest_pos()
+                    .is_some_and(|pos| rect.contains(pos))
+            });
         let response = response.interact(egui::Sense::click());
         if response.hovered() && !over_version_area {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1274,10 +1276,35 @@ fn dependency_row(
     // 版本框的交互放在整卡 `interact` **之后**注册：egui 里重叠区域由后注册的
     // 控件接管点击。放在前面会被整卡抢走，表现为「点版本框没反应、版本切不了」。
     if let (Some(rect), Some(label)) = (version_rect, version_label.as_deref()) {
-        version_dropdown(ui, dep, dep_index, rect, label, selections, pick_dep);
+        version_dropdown(
+            ui,
+            dep,
+            dep_index,
+            installing,
+            VersionBox { rect, label },
+            selections,
+            pick_dep,
+        );
     }
     // 返回版本框的矩形：测试要靠它精确点到「版本区」，正常调用方忽略。
     version_rect
+}
+
+/// 版本框算不算「安装区」的一部分：会安装、没装过、也没在装。
+///
+/// 在这个状态下点版本框**不能**切换装/不装——它是版本选择区。
+/// 反过来，不安装时版本框不属于安装区，点它就等于表达「我要装」，
+/// 应当照常切换装/不装。
+fn version_box_is_zone(dep: &DepChoice, installing: bool) -> bool {
+    !installing && dep.including && !dep.installed
+}
+
+/// 版本框能不能真的展开下拉：是安装区，**且版本列表已经到手**。
+///
+/// 版本还没拉回来（或拉失败）时不展开——否则会弹出一个空的选择栏，
+/// 看着像「有得选」，其实一项都没有。
+fn version_box_can_open(dep: &DepChoice, installing: bool) -> bool {
+    version_box_is_zone(dep, installing) && !dep.versions.is_empty()
 }
 
 /// 依赖行右侧的固定宽度区域：只负责**画**，不注册交互也不开下拉。
@@ -1295,6 +1322,7 @@ fn draw_version_area(
     ui: &mut egui::Ui,
     palette: &theme::Palette,
     dep: &DepChoice,
+    installing: bool,
 ) -> (egui::Rect, String) {
     let on = dep.including && !dep.installed;
     let (rect, _) = ui.allocate_exact_size(
@@ -1353,7 +1381,7 @@ fn draw_version_area(
         egui::FontId::proportional(theme::FONT_SMALL),
         text_color,
     );
-    if on {
+    if version_box_can_open(dep, installing) {
         // 箭头画在右侧固定位置，和文字截断互不影响。
         let center = egui::pos2(
             rect.right() - theme::SPACE_3 - arrow_width / 2.0,
@@ -1377,17 +1405,25 @@ fn draw_version_area(
 ///
 /// 只在「会安装、且还没开始装」时才有交互；不安装时整块是灰的，点了什么都不做，
 /// 也绝不能变成「切换装/不装」。
+/// 版本框画在哪儿、悬停提示什么——由 [`draw_version_area`] 交回来。
+struct VersionBox<'a> {
+    rect: egui::Rect,
+    label: &'a str,
+}
+
 fn version_dropdown(
     ui: &mut egui::Ui,
     dep: &DepChoice,
     dep_index: usize,
-    rect: egui::Rect,
-    label: &str,
+    installing: bool,
+    version_box: VersionBox<'_>,
     selections: &mut [usize],
     pick_dep: &mut Option<(usize, usize)>,
 ) {
-    let on = dep.including && !dep.installed;
-    if !on {
+    let VersionBox { rect, label } = version_box;
+    if !version_box_can_open(dep, installing) {
+        // 没版本可选的（还在加载 / 加载失败 / 不安装 / 已安装）不注册交互：
+        // 这次点击自然落回整卡，该切装/不装的切换、该无反应的无反应。
         return;
     }
     // 用项目 id 做 id：行顺序变了也不会串到别的依赖上。
@@ -1517,6 +1553,35 @@ fn draw_install_progress(ui: &mut egui::Ui, palette: &theme::Palette, live: &Ins
 mod tests {
     use super::friendly_install_error;
 
+    /// 版本框两个判定的纯逻辑（不涉及绘制，直接锁规则）。
+    mod version_box_rules {
+        use super::super::{version_box_can_open, version_box_is_zone};
+        use super::dependency_row_clicks::dep_with;
+
+        #[test]
+        fn cannot_open_before_versions_are_loaded() {
+            // 版本还没拉回来（或拉失败）：能展开的话会弹出一个空选择栏，
+            // 看着像「有得选」其实一项都没有。
+            assert!(!version_box_can_open(&dep_with(true, false), false));
+            assert!(version_box_can_open(&dep_with(true, true), false));
+        }
+
+        #[test]
+        fn not_including_is_not_a_version_zone() {
+            // 不安装时版本框不属于安装区 → 点击要交回整卡去切换装/不装。
+            assert!(!version_box_is_zone(&dep_with(false, true), false));
+            assert!(!version_box_can_open(&dep_with(false, true), false));
+            assert!(version_box_is_zone(&dep_with(true, true), false));
+        }
+
+        #[test]
+        fn installing_disables_the_zone() {
+            // 安装已经在跑：整行只读，版本框没有交互。
+            assert!(!version_box_is_zone(&dep_with(true, true), true));
+            assert!(!version_box_can_open(&dep_with(true, true), true));
+        }
+    }
+
     /// 依赖行交互的回归测试。
     ///
     /// 之前的 bug：版本框的点击先注册，整卡的 `interact` 后注册又覆盖了同一块区域，
@@ -1533,6 +1598,11 @@ mod tests {
 
         /// 一行三选一的依赖，默认「会安装」。
         fn dep() -> DepChoice {
+            dep_with(true, true)
+        }
+
+        /// 可调「是否纳入安装 / 版本是否已加载」的依赖。
+        pub(super) fn dep_with(including: bool, versions_loaded: bool) -> DepChoice {
             let version = |name: &str| MarketVersion {
                 id: name.to_owned(),
                 name: name.to_owned(),
@@ -1555,10 +1625,14 @@ mod tests {
                 cross_installed: None,
                 file_present: false,
                 kind: DependencyKind::Required,
-                including: true,
+                including,
                 installed: false,
-                versions: vec![version("0.6.13"), version("0.6.12"), version("0.6.11")],
-                selected: Some(0),
+                versions: if versions_loaded {
+                    vec![version("0.6.13"), version("0.6.12"), version("0.6.11")]
+                } else {
+                    Vec::new()
+                },
+                selected: if versions_loaded { Some(0) } else { None },
                 loading: false,
                 error: None,
                 previous_want: true,
@@ -1591,8 +1665,7 @@ mod tests {
             }
         }
 
-        fn harness() -> Harness<'static, Row> {
-            let dep = dep();
+        fn harness_of(dep: DepChoice) -> Harness<'static, Row> {
             let palette = theme::DARK;
             let mut harness = Harness::new_ui_state(
                 move |ui, row: &mut Row| {
@@ -1622,6 +1695,10 @@ mod tests {
             harness.set_size(egui::vec2(600.0, 120.0));
             harness.run();
             harness
+        }
+
+        fn harness() -> Harness<'static, Row> {
+            harness_of(dep())
         }
 
         #[test]
@@ -1664,6 +1741,39 @@ mod tests {
                 harness.state().pick,
                 Some((0, 1)),
                 "点第二项应当报告 (依赖下标 0, 版本下标 1)"
+            );
+        }
+
+        #[test]
+        fn no_versions_means_no_dropdown() {
+            // 版本还没拉回来时点版本框不能弹出空的选择栏——那看着像「有得选」，
+            // 实际一项都没有。此时它也不是「安装区」，不该顺手切掉装/不装。
+            let mut harness = harness_of(dep_with(true, false));
+            let rect = harness.state().version_rect.expect("版本框应当画出来了");
+            click_at(&mut harness, rect.center());
+            harness.run();
+            assert_eq!(
+                harness.state().toggle,
+                None,
+                "版本没加载好时点版本框不该切换装/不装"
+            );
+            assert!(
+                harness.query_by_label("0.6.12").is_none(),
+                "版本列表为空时不该展开下拉"
+            );
+        }
+
+        #[test]
+        fn clicking_version_box_when_not_including_toggles_install() {
+            // 不安装时版本框不属于安装区：点它的意图就是「我要装」，应当切换装/不装。
+            let mut harness = harness_of(dep_with(false, true));
+            let rect = harness.state().version_rect.expect("版本框应当画出来了");
+            click_at(&mut harness, rect.center());
+            harness.run();
+            assert_eq!(
+                harness.state().toggle,
+                Some(0),
+                "不安装时点版本框应当切换成安装"
             );
         }
 
