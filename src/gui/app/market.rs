@@ -759,7 +759,10 @@ impl GuiApp {
             .enumerate()
             .map(|(index, dep)| (dep.project_id.clone(), index))
             .collect();
-        let tree = install.deps_tree.clone();
+        let mut tree = install.deps_tree.clone();
+        // 摊平前先排一遍：同一层里必选在前、可选在后（层内保持原有顺序）。
+        // 只排同一层的兄弟，父子关系不动，树形导引线才不会错位。
+        sort_dep_nodes(&mut tree);
         // 先把树摊成完整节点序列（含子层），同一项目只保留最靠前的一张。
         let mut flat: Vec<DepChoice> = Vec::new();
         let mut kept: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -1253,6 +1256,34 @@ fn mod_file_present(mods_dir: &std::path::Path, file_name: &str) -> bool {
     mods_dir.join(disabled).exists()
 }
 
+/// 同一层的依赖排序：**必须**排前面，**可选**排后面。
+///
+/// 只排兄弟节点，不跨层搬动——子依赖必须留在自己父级下面，否则树形导引线和
+/// 「缩进表示层级」的约定就废了。同类之间保持原顺序（`sort_by_key` 是稳定排序）。
+fn sort_dep_nodes(nodes: &mut [crate::gui::app::DepNode]) {
+    nodes.sort_by_key(|node| dependency_rank(node.spec.kind));
+    for node in nodes.iter_mut() {
+        sort_dep_specs(&mut node.spec.children);
+    }
+}
+
+fn sort_dep_specs(specs: &mut [crate::core::market::DepSpec]) {
+    specs.sort_by_key(|spec| dependency_rank(spec.kind));
+    for spec in specs.iter_mut() {
+        sort_dep_specs(&mut spec.children);
+    }
+}
+
+/// 排序权重：必须 0、可选 1，其余（理论上不会进列表）排最后。
+fn dependency_rank(kind: crate::core::market::DependencyKind) -> u8 {
+    use crate::core::market::DependencyKind;
+    match kind {
+        DependencyKind::Required => 0,
+        DependencyKind::Optional => 1,
+        _ => 2,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::core::market::{DependencyKind, MarketDependency, MarketPlatform, MarketVersion};
@@ -1291,6 +1322,73 @@ mod tests {
                     version_id: None,
                 })
                 .collect(),
+        }
+    }
+
+    /// 同层排序：必须在前、可选在后，且子依赖不会离开自己的父级。
+    mod dep_sorting {
+        use crate::core::market::{DepSpec, DependencyKind};
+        use crate::gui::app::DepNode;
+
+        fn spec(id: &str, kind: DependencyKind) -> DepSpec {
+            DepSpec {
+                project_id: id.to_owned(),
+                kind,
+                version_id: None,
+                children: Vec::new(),
+                forced_wanted: None,
+            }
+        }
+
+        fn node(id: &str, kind: DependencyKind) -> DepNode {
+            DepNode {
+                spec: spec(id, kind),
+            }
+        }
+
+        #[test]
+        fn required_sorts_before_optional() {
+            let mut nodes = vec![
+                node("opt-a", DependencyKind::Optional),
+                node("req-a", DependencyKind::Required),
+                node("opt-b", DependencyKind::Optional),
+                node("req-b", DependencyKind::Required),
+            ];
+            super::super::sort_dep_nodes(&mut nodes);
+            let ids: Vec<&str> = nodes.iter().map(|n| n.spec.project_id.as_str()).collect();
+            assert_eq!(
+                ids,
+                ["req-a", "req-b", "opt-a", "opt-b"],
+                "同类之间保持原顺序"
+            );
+        }
+
+        #[test]
+        fn sorting_is_per_level_not_flat() {
+            // 可选的父级带着必选的子依赖：排序后父级整体往后挪，
+            // 但子依赖必须还挂在它下面，不能跑到根层去。
+            let mut parent = node("opt-parent", DependencyKind::Optional);
+            parent.spec.children = vec![
+                spec("child-opt", DependencyKind::Optional),
+                spec("child-req", DependencyKind::Required),
+            ];
+            let mut nodes = vec![parent, node("req-root", DependencyKind::Required)];
+            super::super::sort_dep_nodes(&mut nodes);
+
+            assert_eq!(nodes[0].spec.project_id, "req-root", "必选在根层排前面");
+            let parent = &nodes[1];
+            assert_eq!(parent.spec.project_id, "opt-parent");
+            let kids: Vec<&str> = parent
+                .spec
+                .children
+                .iter()
+                .map(|c| c.project_id.as_str())
+                .collect();
+            assert_eq!(
+                kids,
+                ["child-req", "child-opt"],
+                "子层内部也必选优先，但仍在父级下面"
+            );
         }
     }
 
