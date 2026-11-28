@@ -201,10 +201,11 @@ impl GuiApp {
                     // 主版本选择：和「安装原版」那套完全同款——收起时是一行选择框，
                     // 展开后是「搜索 + 类型胶囊 + 三栏列表（版本名 / 类型标签 / 日期）」。
                     // 不用 ComboBox 是因为它处理不了搜索框和胶囊：弹层任何点击都会关掉。
+                    // 收起时只显示版本号：日期与类型在展开的列表里都有了。
                     let label = state
                         .selected
                         .and_then(|index| state.versions.get(index))
-                        .map(version_picker_text)
+                        .map(|version| version.name.clone())
                         .unwrap_or_else(|| "选择版本".to_owned());
                     if crate::gui::pages::home::selector_row(ui, palette, &label, state.picker_open)
                         .clicked()
@@ -1473,30 +1474,6 @@ fn draw_version_panel(
         });
 }
 
-/// 主版本下拉里一行的文字。
-///
-/// 默认只列正式版，所以正式版不再啰嗦标「正式版」；只有混进测试版/内测版时
-/// 才把类型写上，避免列表里出现两串看不出差别的版本号。日期取 `YYYY-MM-DD`，
-/// 没有发布时间的就省掉这一段。
-fn version_picker_text(version: &crate::core::market::MarketVersion) -> String {
-    let mut text = version.name.clone();
-    if !version.is_release() {
-        text.push_str("  ·  ");
-        text.push_str(version.kind_label());
-    }
-    let published = version
-        .published
-        .as_deref()
-        .unwrap_or_default()
-        .get(..10)
-        .unwrap_or_default();
-    if !published.is_empty() {
-        text.push_str("  ·  ");
-        text.push_str(published);
-    }
-    text
-}
-
 /// 依赖列表的可视高度：只取整行，避免卡片被切断。
 ///
 /// 行距 = 卡片高 + `item_spacing.y`。卡片高 = 控件高 + 上下内边距
@@ -1827,54 +1804,6 @@ mod tests {
             assert!(MarketVersionFilter::Alpha.accepts(&v("weird")));
             assert!(!MarketVersionFilter::Alpha.accepts(&beta));
             assert!(!MarketVersionFilter::Alpha.accepts(&release));
-        }
-    }
-
-    /// 主版本下拉的文案。
-    mod picker_text {
-        use super::super::version_picker_text;
-        use crate::core::market::MarketVersion;
-
-        fn version(name: &str, kind: &str, published: Option<&str>) -> MarketVersion {
-            MarketVersion {
-                id: name.to_owned(),
-                name: name.to_owned(),
-                kind: kind.to_owned(),
-                published: published.map(str::to_owned),
-                file_name: format!("{name}.jar"),
-                download_url: "https://example.invalid/x.jar".to_owned(),
-                sha1: None,
-                file_size: None,
-                dependencies: Vec::new(),
-            }
-        }
-
-        #[test]
-        fn release_omits_the_redundant_kind() {
-            // 默认只列正式版，再标一遍「正式版」是噪音。
-            let text = version_picker_text(&version(
-                "1.21.1-8.9.0",
-                "release",
-                Some("2026-09-27T10:00:00Z"),
-            ));
-            assert_eq!(text, "1.21.1-8.9.0  ·  2026-09-27");
-        }
-
-        #[test]
-        fn prerelease_keeps_the_kind_label() {
-            // 混进测试版时必须标出来，否则和正式版同名的版本分不清。
-            let text = version_picker_text(&version(
-                "1.21.1-8.9.0",
-                "beta",
-                Some("2026-09-27T10:00:00Z"),
-            ));
-            assert_eq!(text, "1.21.1-8.9.0  ·  测试版  ·  2026-09-27");
-        }
-
-        #[test]
-        fn missing_date_is_omitted() {
-            let text = version_picker_text(&version("1.0.0", "release", None));
-            assert_eq!(text, "1.0.0");
         }
     }
 
