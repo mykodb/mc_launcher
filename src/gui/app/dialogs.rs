@@ -267,16 +267,39 @@ impl GuiApp {
                     // 依赖清单：主版本选好后，把它声明的依赖（必须/可选）逐张卡片列出。
                     // 卡片排成网格式的两列自适布局，长版本名也不会把弹层撑宽。
                     if state.selected.is_some() && !state.deps.is_empty() {
-                        let required = state
-                            .deps
-                            .iter()
-                            .filter(|dep| dep.kind == crate::core::market::DependencyKind::Required)
-                            .count();
-                        let optional = state
-                            .deps
-                            .iter()
-                            .filter(|dep| dep.kind == crate::core::market::DependencyKind::Optional)
-                            .count();
+                        // 计数只算**主版本自己声明的**依赖，不含展开出来的子层——
+                        // 否则「必须 5 · 可选 4」会因为多展开几个子依赖而变成
+                        // 「必须 7 · 可选 5」，和这个版本实际声明的东西对不上。
+                        let declared = state
+                            .selected
+                            .and_then(|index| state.versions.get(index))
+                            .map(|version| &version.dependencies);
+                        let required = declared
+                            .map(|deps| {
+                                deps.iter()
+                                    .filter(|dep| {
+                                        dep.kind == crate::core::market::DependencyKind::Required
+                                    })
+                                    .count()
+                            })
+                            .unwrap_or_else(|| {
+                                state
+                                    .deps
+                                    .iter()
+                                    .filter(|dep| {
+                                        dep.kind == crate::core::market::DependencyKind::Required
+                                    })
+                                    .count()
+                            });
+                        let optional = declared
+                            .map(|deps| {
+                                deps.iter()
+                                    .filter(|dep| {
+                                        dep.kind == crate::core::market::DependencyKind::Optional
+                                    })
+                                    .count()
+                            })
+                            .unwrap_or_default();
                         ui.add_space(theme::SPACE_3);
                         ui.separator();
                         ui.label(
@@ -1099,7 +1122,8 @@ fn dependency_row(
     // 缩进放在**卡片外面**：子依赖的卡片本身右移并变窄，看起来才是「嵌在父级
     // 里面」；若像原先那样只在卡片内容里 `add_space`，所有卡片一样宽、只是文字
     // 往右挪，层级感出不来。
-    let indent = theme::SPACE_4 * f32::from(dep.depth);
+    let indent_per_level = theme::SPACE_4;
+    let indent = indent_per_level * f32::from(dep.depth);
     let response = ui
         .horizontal(|ui| {
             if indent > 0.0 {
@@ -1276,6 +1300,25 @@ fn dependency_row(
                 .response
         })
         .inner;
+
+    // 层级导引线：卡片之间的缩进只有 16px，在 500 多像素宽的卡片上几乎看不出来，
+    // 光凭左右边缘分不清谁是谁的子项。这里在缩进缝里画竖线（每个祖先一列），
+    // 再画一小段横线接到卡片上，像树形目录一样把层级挑明。
+    if dep.depth > 0 {
+        let spacing_y = ui.spacing().item_spacing.y;
+        // 竖线上下各探出半个行距，相邻行的线才能接成一条，不会一截一截断开。
+        let top = response.rect.top() - spacing_y * 0.5;
+        let bottom = response.rect.bottom() + spacing_y * 0.5;
+        let stroke = egui::Stroke::new(1.0, theme::blend(palette.border, palette.text_dim, 0.35));
+        let painter = ui.painter();
+        for level in 1..=dep.depth {
+            let x = response.rect.left() - (f32::from(level) - 0.5) * indent_per_level;
+            painter.vline(x, top..=bottom, stroke);
+            if level == dep.depth {
+                painter.hline(x..=response.rect.left(), response.rect.center().y, stroke);
+            }
+        }
+    }
 
     // 整卡点击切换：版本区那一块不参与——**但只在它确实是个版本选择区时**。
     // 不安装时版本框不属于安装区，点它就等于「我要装」，要交回整卡切换。
