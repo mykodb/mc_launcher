@@ -680,11 +680,27 @@ pub(crate) fn three_column_row(
             ))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    id_cell.label(
-        egui::RichText::new(id)
-            .size(theme::FONT_BODY)
-            .color(palette.text),
+    // 版本号可以很长（`1.8.14-beta.1+1.21.1-neoforge`），列宽是固定的：按可用宽度
+    // 补省略号，别让文字压到后面的类型标签上。折叠了才挂悬浮全名。
+    let id_max = ID_W - theme::SPACE_2;
+    let shown = crate::gui::pages::tasks::fit_text(
+        &id_cell,
+        id,
+        egui::FontId::proportional(theme::FONT_BODY),
+        palette.text,
+        id_max,
     );
+    let id_response = id_cell.add(
+        egui::Label::new(
+            egui::RichText::new(&shown)
+                .size(theme::FONT_BODY)
+                .color(palette.text),
+        )
+        .truncate(),
+    );
+    if shown != id {
+        id_response.on_hover_text(id);
+    }
 
     if let Some(tag) = tag {
         let mut tag_cell = ui.new_child(
