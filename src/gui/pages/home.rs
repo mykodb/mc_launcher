@@ -672,7 +672,7 @@ pub(crate) fn three_column_row(
     const NOTE_W: f32 = 52.0;
     let left = rect.left() + theme::SPACE_2;
 
-    let mut id_cell = ui.new_child(
+    let id_cell = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(egui::Rect::from_min_size(
                 egui::pos2(left, rect.top()),
@@ -690,17 +690,26 @@ pub(crate) fn three_column_row(
         palette.text,
         id_max,
     );
-    id_cell.add(
-        egui::Label::new(
-            egui::RichText::new(&shown)
-                .size(theme::FONT_BODY)
-                .color(palette.text),
-        )
-        .truncate(),
-    );
-    // 折叠了就挂悬浮全名。挂在**整行**响应上而不是文字标签上：文字是画进
-    // 固定宽度的子区域里的，指针落点稍有偏差就悬不到，行响应才是稳的目标。
+    // 折叠了就挂悬浮全名，但**只有指针落在文字那一段上**才弹：停在行内空白处
+    // （类型标签、日期那边）不该出提示。
+    //
+    // 提示仍然挂在整行响应上——文字标签自己收不到悬停（被行响应的层级压住），
+    // 而给文字单独 `interact` 又会把点击从行上抢走，所以这里用「指针位置」当条件。
     let truncated = shown != id;
+    let text_width = id_cell
+        .painter()
+        .layout_no_wrap(
+            shown.clone(),
+            egui::FontId::proportional(theme::FONT_BODY),
+            palette.text,
+        )
+        .size()
+        .x;
+    let text_rect = egui::Rect::from_min_size(
+        egui::pos2(left, rect.top()),
+        egui::vec2(text_width.max(1.0), rect.height()),
+    );
+    let over_text = truncated && ui.rect_contains_pointer(text_rect);
 
     if let Some(tag) = tag {
         let mut tag_cell = ui.new_child(
@@ -725,7 +734,7 @@ pub(crate) fn three_column_row(
         );
         theme::hint(&mut note_cell, &palette, note);
     }
-    if truncated {
+    if over_text {
         response.on_hover_text(id)
     } else {
         response
@@ -818,11 +827,10 @@ mod three_column_row_tooltip {
 
     const LONG: &str = "1.8.14-beta.1+1.21.1-neoforge";
 
-    /// 悬停被折叠的版本行时，完整版本名应当出现在 tooltip 里。
+    /// 悬停在 `at` 时，树里「标签等于完整版本名」的节点数。
     ///
-    /// 判据：树里「标签等于完整版本名」的节点数。文字本身显示的是省略版，所以
-    /// 完整名只可能来自 tooltip。
-    fn tooltip_count(id: &str) -> usize {
+    /// 文字本身显示的是省略版，所以完整名只可能来自 tooltip：>0 就是弹了。
+    fn tooltip_count(id: &str, at: egui::Pos2) -> usize {
         let mut harness = Harness::new_ui_state(
             |ui, _: &mut ()| {
                 theme::install_fonts(ui.ctx());
@@ -840,7 +848,7 @@ mod three_column_row_tooltip {
         );
         harness.set_size(egui::vec2(420.0, 60.0));
         harness.run();
-        harness.hover_at(egui::pos2(90.0, 14.0));
+        harness.hover_at(at);
         harness.run();
         harness.run();
         harness
@@ -851,13 +859,30 @@ mod three_column_row_tooltip {
     }
 
     #[test]
-    fn truncated_row_reveals_full_id_on_hover() {
-        assert_eq!(tooltip_count(LONG), 1, "折叠的行悬停时应显示完整版本名");
+    fn truncated_text_reveals_full_id() {
+        // x=90 落在版本号那一段文字上。
+        assert!(
+            tooltip_count(LONG, egui::pos2(90.0, 14.0)) > 0,
+            "折叠的文字悬停时应显示完整版本名"
+        );
     }
 
-    /// 没折叠的行不该有多余提示。
     #[test]
-    fn short_row_has_no_tooltip() {
-        assert_eq!(tooltip_count("1.21.1"), 0, "没折叠就不该有 tooltip");
+    fn hovering_empty_part_of_row_shows_nothing() {
+        // x=300 已经是右侧日期那一带了：那里不是文字，不该弹。
+        assert_eq!(
+            tooltip_count(LONG, egui::pos2(300.0, 14.0)),
+            0,
+            "行内空白处不该弹提示"
+        );
+    }
+
+    #[test]
+    fn short_id_has_no_tooltip() {
+        assert_eq!(
+            tooltip_count("1.21.1", egui::pos2(90.0, 14.0)),
+            0,
+            "没折叠就不该有 tooltip"
+        );
     }
 }
