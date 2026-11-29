@@ -690,7 +690,7 @@ pub(crate) fn three_column_row(
         palette.text,
         id_max,
     );
-    let id_response = id_cell.add(
+    id_cell.add(
         egui::Label::new(
             egui::RichText::new(&shown)
                 .size(theme::FONT_BODY)
@@ -698,9 +698,9 @@ pub(crate) fn three_column_row(
         )
         .truncate(),
     );
-    if shown != id {
-        id_response.on_hover_text(id);
-    }
+    // 折叠了就挂悬浮全名。挂在**整行**响应上而不是文字标签上：文字是画进
+    // 固定宽度的子区域里的，指针落点稍有偏差就悬不到，行响应才是稳的目标。
+    let truncated = shown != id;
 
     if let Some(tag) = tag {
         let mut tag_cell = ui.new_child(
@@ -725,7 +725,11 @@ pub(crate) fn three_column_row(
         );
         theme::hint(&mut note_cell, &palette, note);
     }
-    response
+    if truncated {
+        response.on_hover_text(id)
+    } else {
+        response
+    }
 }
 
 /// MC 版本行：id + 类型标签 + 已安装。
@@ -802,4 +806,58 @@ pub(crate) fn loader_chip(
         .corner_radius(egui::CornerRadius::same(theme::RADIUS_PILL))
         .min_size(egui::vec2(0.0, theme::CONTROL_HEIGHT)),
     )
+}
+
+#[cfg(test)]
+mod three_column_row_tooltip {
+    use crate::gui::pages::home::three_column_row;
+    use crate::gui::theme;
+    use eframe::egui;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::NodeT;
+
+    const LONG: &str = "1.8.14-beta.1+1.21.1-neoforge";
+
+    /// 悬停被折叠的版本行时，完整版本名应当出现在 tooltip 里。
+    ///
+    /// 判据：树里「标签等于完整版本名」的节点数。文字本身显示的是省略版，所以
+    /// 完整名只可能来自 tooltip。
+    fn tooltip_count(id: &str) -> usize {
+        let mut harness = Harness::new_ui_state(
+            |ui, _: &mut ()| {
+                theme::install_fonts(ui.ctx());
+                theme::apply(ui.ctx(), &theme::DARK);
+                three_column_row(
+                    ui,
+                    theme::DARK,
+                    LONG,
+                    Some("正式版"),
+                    Some("2026-06-13"),
+                    false,
+                );
+            },
+            (),
+        );
+        harness.set_size(egui::vec2(420.0, 60.0));
+        harness.run();
+        harness.hover_at(egui::pos2(90.0, 14.0));
+        harness.run();
+        harness.run();
+        harness
+            .root()
+            .children_recursive()
+            .filter(|node| node.accesskit_node().label().as_deref() == Some(id))
+            .count()
+    }
+
+    #[test]
+    fn truncated_row_reveals_full_id_on_hover() {
+        assert_eq!(tooltip_count(LONG), 1, "折叠的行悬停时应显示完整版本名");
+    }
+
+    /// 没折叠的行不该有多余提示。
+    #[test]
+    fn short_row_has_no_tooltip() {
+        assert_eq!(tooltip_count("1.21.1"), 0, "没折叠就不该有 tooltip");
+    }
 }
