@@ -672,7 +672,7 @@ pub(crate) fn three_column_row(
     const NOTE_W: f32 = 52.0;
     let left = rect.left() + theme::SPACE_2;
 
-    let id_cell = ui.new_child(
+    let mut id_cell = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(egui::Rect::from_min_size(
                 egui::pos2(left, rect.top()),
@@ -690,6 +690,17 @@ pub(crate) fn three_column_row(
         palette.text,
         id_max,
     );
+    // 真正把（可能已折叠的）版本号画出来。
+    id_cell.add(
+        egui::Label::new(
+            egui::RichText::new(&shown)
+                .size(theme::FONT_BODY)
+                .color(palette.text),
+        )
+        .truncate()
+        .sense(egui::Sense::hover()),
+    );
+
     // 折叠了就挂悬浮全名，但**只有指针落在文字那一段上**才弹：停在行内空白处
     // （类型标签、日期那边）不该出提示。
     //
@@ -874,6 +885,42 @@ mod three_column_row_tooltip {
             tooltip_count(LONG, egui::pos2(300.0, 14.0)),
             0,
             "行内空白处不该弹提示"
+        );
+    }
+
+    /// 版本号本身必须画出来——上一轮重写这段时把渲染弄丢过，只剩截断算法，
+    /// 列表里整列空白。
+    ///
+    /// 判据用 accesskit 的 `value`：egui 的 `Label` 把文本放在 `value` 里，
+    /// `label()` 是空的（踩过这个坑）。
+    #[test]
+    fn version_text_is_actually_rendered() {
+        let mut harness = Harness::new_ui_state(
+            |ui, _: &mut ()| {
+                theme::install_fonts(ui.ctx());
+                theme::apply(ui.ctx(), &theme::DARK);
+                three_column_row(
+                    ui,
+                    theme::DARK,
+                    "1.21.1",
+                    Some("正式版"),
+                    Some("2026-06-13"),
+                    false,
+                );
+            },
+            (),
+        );
+        harness.set_size(egui::vec2(420.0, 60.0));
+        harness.run();
+
+        let texts: Vec<String> = harness
+            .root()
+            .children_recursive()
+            .filter_map(|node| node.accesskit_node().value())
+            .collect();
+        assert!(
+            texts.iter().any(|text| text == "1.21.1"),
+            "版本号要真的渲染出来：{texts:?}"
         );
     }
 
